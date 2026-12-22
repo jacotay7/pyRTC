@@ -213,6 +213,64 @@ def test_standard_integrator_uses_nonblocking_wfc_read():
     assert "correction" in sent
 
 
+@pytest.mark.parametrize("clear", [("flatten",), ("start",), ("flatten", "start")])
+def test_flatten_and_start_clear_the_pid_state(clear):
+    """An old integral must not push the corrector after a flatten or a restart."""
+    signal, wfc = private_stream("signal", (2,), "f4"), private_stream("wfc", (2,), "f4")
+    signal.write(np.zeros(2, dtype=np.float32))
+    wfc.write(np.zeros(2, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "p_gain": 0.2,
+            "i_gain": 0.1,
+            "d_gain": 0.3,
+        }
+    )
+    try:
+        loop.im = np.eye(2, dtype=np.float32)
+        loop.compute_cm()
+        loop.start()
+        held = _iterate(loop, "pid_integrator", [1.0, -1.0], frames=20)
+        assert np.any(loop.integral != 0)
+        loop.start()  # already running: must not disturb the loop
+        assert np.any(loop.integral != 0)
+        loop.stop()
+        for method in clear:
+            getattr(loop, method)()
+        start = np.zeros(2) if "flatten" in clear else held
+        after = _iterate(loop, "pid_integrator", [0.0, 0.0], frames=5)
+        assert np.allclose(after, start)
+    finally:
+        loop.close()
+
+
+def test_flatten_and_start_forget_the_sent_commands():
+    """``predictive_integrator`` must not subtract a command from before the flatten."""
+    signal, wfc = private_stream("signal", (2,), "f4"), private_stream("wfc", (2,), "f4")
+    signal.write(np.zeros(2, dtype=np.float32))
+    wfc.write(np.zeros(2, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.5,
+        }
+    )
+    try:
+        loop.im = np.eye(2, dtype=np.float32)
+        loop.compute_cm()
+        _iterate(loop, "predictive_integrator", [1.0, 1.0], frames=5)
+        loop.flatten()
+        _iterate(loop, "predictive_integrator", [1.0, 1.0])
+        assert np.allclose(loop.recorded_pol()[-1], 1.0)  # signal minus a flat corrector
+    finally:
+        loop.close()
+
+
 def test_loop_compute_cm_zero_matrix_without_failure():
     loop = bare_component(loop_mod.Loop)
     loop.num_modes = 3
