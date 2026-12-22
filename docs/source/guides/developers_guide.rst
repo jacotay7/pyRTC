@@ -76,9 +76,11 @@ GitHub Actions runs on pull requests into ``dev`` and ``main`` and on pushes to
 
 - ``python-install.yml``:
 
-  - ``install`` runs the suite with coverage on Python 3.10-3.14, plus the wheel
-    checks and the perf smoke gate;
-  - ``smoke-system-notebook`` runs the end-to-end system tests and notebooks;
+  - ``wheel`` builds the wheel and installs it into a clean environment;
+  - ``install`` runs the suite with coverage on Python 3.10-3.14, on 3.12 with
+    the CPU build of torch (the torch tests skip elsewhere);
+  - ``smoke-system-notebook`` runs the end-to-end system tests and notebooks
+    with the OOPAO and SPECULA simulators, and the perf smoke gate;
   - ``free-threaded`` runs the suite on 3.14t with ``PYTHON_GIL=0``, without
     ``tests/system``;
   - ``aarch64`` runs the whole suite, system tests included, on an ARM64
@@ -90,9 +92,9 @@ GitHub Actions runs on pull requests into ``dev`` and ``main`` and on pushes to
 - ``gui-smoke.yml`` (``qt-offscreen``): the Qt manager GUI and viewer on the
   offscreen platform.
 - ``isio-bridge.yml``: builds ImageStreamIO and runs the ISIO bridge tests.
-- ``lint.yml``: ``ruff check`` and ``ruff format --check``.
+- ``lint.yml``: ``ruff check`` and ``ruff format --check``, with a pinned ruff.
 - ``publish-package.yml``: builds and publishes to PyPI, on a release or by
-  hand.
+  hand. A release tag must match the version in ``pyproject.toml``.
 
 The simulator system tests are timing-sensitive on busy runners; see the
 notes on loop delay in ``AGENTS.md`` before tightening their thresholds.

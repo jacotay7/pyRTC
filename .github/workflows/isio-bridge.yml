@@ -11,6 +11,14 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run of the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   isio:
     runs-on: ubuntu-latest
