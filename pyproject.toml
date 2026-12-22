@@ -93,10 +93,16 @@ genicam = [
 micromanager = [
 	"pymmcore-plus>=0.11",
 ]
-hardware = [
+# Vendor SDK wrappers, one extra each: their supported Python versions do not
+# overlap (rotpy has wheels up to 3.11, pipython 2.14 needs 3.12).
+pi = [
 	"pipython",
+]
+spinnaker = [
 	"rotpy",
-	"ximea",
+]
+ximea = [
+	"ximea-py",
 ]
 docs = [
 	"sphinx",

@@ -5,6 +5,7 @@ import socket
 import sys
 import time
 from pathlib import Path
+import runpy
 
 import numpy as np
 import pytest
@@ -577,6 +578,24 @@ def test_expected_output_shm_specs_include_specula_shwfs_signal2d():
     assert specs["wfs"]["shape"] == (160, 160)
     assert specs["signal"]["dtype"] == np.float32
     assert specs["signal_2d"]["shape"] == (40, 20)
+
+
+def test_sharp_lab_example_runs_on_the_synthetic_system(tmp_path, capsys, monkeypatch):
+    """The lab script, with the synthetic system in place of the lab hardware."""
+
+    # Another test may have exported its own logging settings.
+    monkeypatch.setenv("PYRTC_LOG_CONSOLE", "1")
+    monkeypatch.setenv("PYRTC_LOG_LEVEL", "INFO")
+
+    script = REPO_ROOT / "examples" / "sharp_lab" / "sharp_lab_example.py"
+    main = runpy.run_path(str(script))["main"]
+    config_path, names = private_synthetic_config(tmp_path)
+
+    try:
+        assert main(["--config", str(config_path), "--duration", "0.5"]) == 0
+    finally:
+        clear_shms(names.values())
+    assert "strehl=" in capsys.readouterr().err
 
 
 def test_socket_json_helpers_handle_back_to_back_messages():

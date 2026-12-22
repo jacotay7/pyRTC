@@ -30,6 +30,23 @@ def test_validate_wfs_config_accepts_valid_defaults():
     validate_wfs_config({"width": 16, "height": 16, "dark_count": 10})
 
 
+@pytest.mark.parametrize(
+    "config_path",
+    sorted((REPO_ROOT / "examples").glob("*/*config*.yaml")),
+    ids=lambda path: path.name,
+)
+def test_example_configs_have_portable_paths_and_name_classes(config_path):
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+
+    for section in config.values():
+        if isinstance(section, dict):
+            paths = [str(v) for k, v in section.items() if k.endswith(("_file", "_dir")) and v]
+            assert not [path for path in paths if Path(path).is_absolute()]
+    # A module in place of a class only works while class_name hides it.
+    for class_path in config["manager"].get("component_classes", {}).values():
+        assert class_path.rsplit(".", 1)[-1][0].isupper(), class_path
+
+
 def test_validate_wfs_config_rejects_invalid_width():
     with pytest.raises(ConfigValidationError):
         validate_wfs_config({"width": 0, "height": 16})

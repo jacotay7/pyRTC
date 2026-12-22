@@ -81,6 +81,23 @@ def build_synthetic_shwfs_response_matrix(
     return response
 
 
+def _wait_for_next_frame(last_frame: float, period: float) -> float:
+    """Sleep until one ``period`` after ``last_frame``, and return that time.
+
+    Counting from the previous frame's due time keeps the rendering time out
+    of the frame rate. A source more than a period late starts again from now
+    rather than rushing to catch up.
+    """
+    now = time.perf_counter()
+    if period <= 0.0:
+        return now
+    due = last_frame + period
+    if now < due:
+        time.sleep(due - now)
+        return due
+    return due if now - due < period else now
+
+
 class SyntheticSHWFS(WavefrontSensor):
     """
     Synthetic Shack-Hartmann wavefront sensor for no-hardware onboarding.
@@ -178,12 +195,7 @@ class SyntheticSHWFS(WavefrontSensor):
         )
 
     def _sleep_for_frame_rate(self):
-        if self.frame_period <= 0.0:
-            return
-        elapsed = time.perf_counter() - self.last_expose_time
-        remaining = self.frame_period - elapsed
-        if remaining > 0:
-            time.sleep(remaining)
+        self.last_expose_time = _wait_for_next_frame(self.last_expose_time, self.frame_period)
 
     def _ensure_correction_stream(self):
         if self.correction_shm is not None:
@@ -281,7 +293,6 @@ class SyntheticSHWFS(WavefrontSensor):
         self.last_slope_signal = slope_signal.astype(np.float32, copy=False)
         self.data = self._render_spot_grid(slopes_2d)
         self.frame_counter += 1
-        self.last_expose_time = time.perf_counter()
         super().expose()
         return
 
@@ -330,12 +341,7 @@ class SyntheticScienceCamera(ScienceCamera):
         return
 
     def _sleep_for_frame_rate(self):
-        if self.frame_period <= 0.0:
-            return
-        elapsed = time.perf_counter() - self.last_expose_time
-        remaining = self.frame_period - elapsed
-        if remaining > 0:
-            time.sleep(remaining)
+        self.last_expose_time = _wait_for_next_frame(self.last_expose_time, self.frame_period)
 
     def _ensure_signal_stream(self):
         if self.signal_shm is not None:
@@ -377,11 +383,11 @@ class SyntheticScienceCamera(ScienceCamera):
         self.peak_dist = float(np.hypot(tip, tilt))
         self.write_stream("strehl", np.array([self.strehl_ratio], dtype=float))
         self.write_stream("tiptilt", np.array([self.peak_dist], dtype=float))
+        self.write_stream("tiptilt_xy", np.array([tip, tilt], dtype=float))
         self.data = np.clip(image, 0.0, np.iinfo(self.image_raw_dtype).max).astype(
             self.image_raw_dtype
         )
         self.frame_counter += 1
-        self.last_expose_time = time.perf_counter()
         super().expose()
         return
 

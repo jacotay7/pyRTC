@@ -58,6 +58,7 @@ Thumbs.db
 *.pth
 examples/*/data_cl/
 coverage.xml
+benchmarks/perf_smoke_report.json
 wheel-test-env
 session_*
 examples/aotpy/output/*

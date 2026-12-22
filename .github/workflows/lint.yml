@@ -37,3 +37,32 @@ jobs:
 
       - name: Run ruff format checks
         run: ruff format --check .
+
+  # A name that PyPI does not have makes the whole extra uninstallable.
+  extras:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check that pip finds every optional dependency
+        run: |
+          python - <<'PY'
+          import subprocess, sys, tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              extras = tomllib.load(f)["project"]["optional-dependencies"]
+          failed = False
+          for requirement in sorted({r for group in extras.values() for r in group}):
+              command = [sys.executable, "-m", "pip", "install", "--dry-run", "--no-deps", "-q", requirement]
+              if subprocess.run(command).returncode:
+                  print(f"::error::pip cannot find {requirement}")
+                  failed = True
+          sys.exit(failed)
+          PY

@@ -737,10 +737,12 @@ class SPECULASystemContext:
     def capture_wfs(self) -> np.ndarray:
         with self._lock:
             self._step_locked()
-            return np.asarray(
-                self._bindings.cpu_array(self.detector.outputs["out_pixels"].pixels),
-                dtype=np.uint16,
+            pixels = np.asarray(
+                self._bindings.cpu_array(self.detector.outputs["out_pixels"].pixels)
             )
+            # Saturate like a detector: a plain cast wraps a bright pixel round
+            # to a dark one.
+            return np.clip(pixels, 0, np.iinfo(np.uint16).max).astype(np.uint16)
 
     def _step_locked(self) -> None:
         """Advance the whole optical chain by one simulation step.
@@ -1284,8 +1286,10 @@ class SPECULAWFCorrector(WavefrontCorrector):
         normalized_conf["num_modes"] = int(self.context.modal_to_command.shape[1])
         super().__init__(normalized_conf)
         self.layout = self.context.dm_layout.astype(bool)
-        self.display_rows = np.asarray(self.context.dm_display_rows, dtype=np.intp)
-        self.display_cols = np.asarray(self.context.dm_display_cols, dtype=np.intp)
+        self.display_sites = (
+            np.asarray(self.context.dm_display_rows, dtype=np.intp),
+            np.asarray(self.context.dm_display_cols, dtype=np.intp),
+        )
         # Resolve create_stream through the WavefrontCorrector module so test
         # doubles patched there are honoured for the 2D display stream too.
         wfc_module = importlib.import_module("pyrtc.wavefront_corrector")
@@ -1318,12 +1322,6 @@ class SPECULAWFCorrector(WavefrontCorrector):
 
     def send_to_hardware(self):
         super().send_to_hardware()
-        if self.correction_vector_2d is not None:
-            self.correction_vector_2d_template.fill(0)
-            self.correction_vector_2d_template[self.display_rows, self.display_cols] = (
-                self.current_shape - self.flat
-            )
-            self.write_stream("wfc_2d", self.correction_vector_2d_template)
         self.context.set_dm_command(self.current_shape.astype(np.float32, copy=False))
 
 
@@ -1622,6 +1620,15 @@ class SPECULAInterface(Component):
     @atmo_pixel_phasescreens.setter
     def atmo_pixel_phasescreens(self, value: Any) -> None:
         self.context.update_atmo_parameter("pixel_phasescreens", int(value))
+
+    def close(self, *args, **kwargs):
+        """Close the provider; standalone, the components it built as well."""
+        if getattr(self, "_standalone_mode", False):
+            for name in ("wfs_interface", "dm_interface", "psf_interface"):
+                component = getattr(self, name, None)
+                if component is not None:
+                    component.close(*args, **kwargs)
+        super().close(*args, **kwargs)
 
     def get_hardware(self):
         if self._standalone_mode:

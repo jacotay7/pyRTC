@@ -101,8 +101,9 @@ class OOPAOWFSensor(WavefrontSensor):
     def expose(self):
         self._propagate_source()
 
-        # Generate a new exposure
-        self.data = self.wfs.cam.frame.astype(np.uint16)
+        # Generate a new exposure. Saturate like a detector: a plain cast wraps
+        # a bright pixel round to a dark one.
+        self.data = np.clip(self.wfs.cam.frame, 0, np.iinfo(np.uint16).max).astype(np.uint16)
         super().expose()
 
         return
@@ -381,13 +382,6 @@ class OOPAOSystemContext:
         )
         self.atmosphere_enabled = False
         self.components: dict[str, Any] = {}
-        self.tel_input = tel
-        self.tel_psf_input = tel_psf
-        self.ngs_input = ngs
-        self.src_input = src
-        self.atm_input = atm
-        self.dm_input = dm
-        self.wfs_input = wfs
         self.tel = tel
         self.tel_psf = tel_psf
         self.ngs = ngs
@@ -459,19 +453,6 @@ class OOPAOSystemContext:
 
     def get_component(self, section_name: str) -> Any:
         return self.components.get(str(section_name))
-
-    def restart_simulation(self):
-        self.__init__(
-            self.resource_conf,
-            self.system_conf,
-            tel=self.tel_input,
-            tel_psf=self.tel_psf_input,
-            ngs=self.ngs_input,
-            src=self.src_input,
-            atm=self.atm_input,
-            dm=self.dm_input,
-            wfs=self.wfs_input,
-        )
 
     def _describe_supported_inputs(self):
         return (
@@ -667,6 +648,15 @@ class OOPAOInterface(Component):
     def remove_atmosphere(self):
         self.context.remove_atmosphere()
         self.logger.info("Disabled OOPAO atmosphere")
+
+    def close(self, *args, **kwargs):
+        """Close the provider; standalone, the components it built as well."""
+        if getattr(self, "_standalone_mode", False):
+            for name in ("wfs_interface", "dm_interface", "psf_interface"):
+                component = getattr(self, name, None)
+                if component is not None:
+                    component.close(*args, **kwargs)
+        super().close(*args, **kwargs)
 
     def get_hardware(self):
         """Return the wrapped WFS, WFC, and PSF components in standalone mode."""

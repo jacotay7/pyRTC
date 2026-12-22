@@ -95,7 +95,13 @@ class ALPAODM(WavefrontCorrector):
             if self.command_cap is None:
                 self.command_cap = 1.0
             self.CAP = self.command_cap
+            configured = self.num_actuators
             self.num_actuators = int(self.dm.Get("NBOfActuator"))
+            if configured != self.num_actuators:
+                raise ValueError(
+                    f"num_actuators is {configured}, but ALPAO mirror {self.serial} "
+                    f"has {self.num_actuators}"
+                )
 
             layout = self.generate_layout()
             self.set_layout(layout)
@@ -115,6 +121,7 @@ class ALPAODM(WavefrontCorrector):
             )
         except Exception:
             logger.exception("Failed to initialize ALPAO DM")
+            self.close()
             raise
 
         return

@@ -150,3 +150,15 @@ def test_components_adopt_the_simulated_geometry(monkeypatch):
     finally:
         for component in (wfs, wfc, psf):
             component.close()
+
+
+def test_standalone_close_accepts_a_timeout_and_a_failed_constructor():
+    from pyrtc.hardware.hcipy_interface import HCIPyInterface
+
+    with pytest.raises(Exception, match="missing required config key"):
+        HCIPyInterface({"wfs": {}, "wfc": {}, "psf": {}}, param=SMALL)
+
+    # What a constructor that raised before building any component leaves.
+    bridge = HCIPyInterface.__new__(HCIPyInterface)
+    bridge._standalone_mode = True
+    bridge.close(1.0)

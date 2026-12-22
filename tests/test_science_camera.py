@@ -80,6 +80,9 @@ def test_science_camera_default_files_plot_and_error_paths(monkeypatch, tmp_path
     with pytest.raises(ValueError, match="No model PSF filename provided"):
         cam.save_model_psf()
 
+    with pytest.raises(ValueError, match="long-exposure PSF is empty"):
+        cam.take_model_psf()
+
     frame = np.arange(16, dtype=np.int32).reshape(4, 4)
     cam.psf_short.write(frame)
     fig = cam.plot()
@@ -90,10 +93,10 @@ def test_science_camera_default_files_plot_and_error_paths(monkeypatch, tmp_path
     assert np.array_equal(cam.model, np.ones((4, 4), dtype=np.float64) * 5)
 
     # The first frame (possibly subtracted with the old dark) is discarded.
-    frames = [np.full((4, 4), value, dtype=np.int32) for value in (100, 2, 4)]
+    frames = [np.full((4, 4), value, dtype=np.int32) for value in (100, 2, 5)]
     cam.read = lambda block=True: frames.pop(0)
     cam.take_dark()
-    assert np.all(cam.dark == 3)
+    assert np.all(cam.dark == 4)  # rint(3.5)
 
 
 def test_science_camera_setter_and_load_error_paths(monkeypatch):
@@ -183,3 +186,27 @@ def test_estimate_strehl_without_flux_is_zero():
     model = _gaussian_psf(1.5)
     assert sci_mod.estimate_strehl(np.zeros_like(model), model) == 0.0
     assert sci_mod.estimate_strehl(model, np.zeros_like(model)) == 0.0
+
+
+def test_tiptilt_xy_gives_the_direction_of_the_offset(monkeypatch):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(sci_mod, "create_stream", private_stream)
+    conf = {
+        "name": "psf",
+        "width": 41,
+        "height": 33,
+        "dark_count": 1,
+        "integration": 1,
+        "functions": [],
+    }
+    cam = sci_mod.ScienceCamera(conf)
+    model = np.zeros((33, 41))
+    model[:, 4:37] = 1000 * _gaussian_psf(1.5)
+    cam.set_model_psf(model)
+    # 3 columns to the right and 4 rows up.
+    cam.psf_long.write(np.roll(model, (-4, 3), axis=(0, 1)))
+    cam.compute_strehl()
+    np.testing.assert_allclose(cam._stream_object("tiptilt_xy").read(), [3, -4], atol=0.05)
+    np.testing.assert_allclose(cam._stream_object("tiptilt").read(), [5], atol=0.05)
+    cam.close()

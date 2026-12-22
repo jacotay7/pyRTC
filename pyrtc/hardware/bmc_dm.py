@@ -27,6 +27,7 @@ import sys
 
 import numpy as np
 
+from pyrtc.hardware import release_device
 from pyrtc.hardware.alpao_dm import circular_actuator_layout
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
@@ -93,14 +94,14 @@ class BMCDM(WavefrontCorrector):
         if error:
             raise RuntimeError(f"BMC open_dm({self.serial!r}) failed: {self._error_text(error)}")
         self._dm_open = True
-        num_actuators = int(self.dm.num_actuators())
-        if conf.get("num_actuators") != num_actuators:
-            logger.info(
-                "BMC DM %s has %s actuators; overriding the config", self.serial, num_actuators
-            )
-            conf["num_actuators"] = num_actuators
-        self._values = np.empty(num_actuators, dtype=np.float64)
         try:
+            num_actuators = int(self.dm.num_actuators())
+            self._values = np.empty(num_actuators, dtype=np.float64)
+            if conf.get("num_actuators") != num_actuators:
+                logger.info(
+                    "BMC DM %s has %s actuators; overriding the config", self.serial, num_actuators
+                )
+                conf["num_actuators"] = num_actuators
             super().__init__(conf)
             self.layout_file = conf.get("layout_file", "")
             self.set_layout(self.generate_layout())
@@ -114,7 +115,7 @@ class BMCDM(WavefrontCorrector):
                 self.command_cap,
             )
         except Exception:
-            self._close_dm()
+            self.close()
             raise
 
     def _error_text(self, error) -> str:
@@ -155,13 +156,15 @@ class BMCDM(WavefrontCorrector):
         if not getattr(self, "_dm_open", False):
             return
         self._dm_open = False
-        try:
+
+        def power_off():
             # Leave the mirror unpowered rather than holding the last shape.
-            self.dm.send_data(np.zeros(self._values.size, dtype=np.float64))
-            self.dm.close_dm()
-            getattr(self, "logger", logger).info("Closed BMC DM %s", self.serial)
-        except Exception:
-            getattr(self, "logger", logger).exception("Failed while closing the BMC DM")
+            if hasattr(self, "_values"):
+                self.dm.send_data(np.zeros(self._values.size, dtype=np.float64))
+
+        component_logger = getattr(self, "logger", logger)
+        release_device(component_logger, "the BMC DM", power_off, self.dm.close_dm)
+        component_logger.info("Closed BMC DM %s", self.serial)
 
     def close(self, *args, **kwargs):
         try:

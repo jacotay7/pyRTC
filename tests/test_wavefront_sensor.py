@@ -16,6 +16,24 @@ def test_downsample_and_rotate_helpers():
     assert rot.shape == img.shape
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.float32])
+@pytest.mark.parametrize("size", [8, 9])
+def test_rotation_by_right_angles_keeps_every_pixel(dtype, size):
+    img = np.arange(1, size * size + 1, dtype=dtype).reshape(size, size) - 20
+    for turns in (-1, 0, 1, 2, 3):
+        rotated = wfs_mod.rotate_image_jit(img, np.radians(90.0 * turns))
+        assert rotated.dtype == dtype
+        # Positive angles go from +x (columns) towards +y (rows).
+        np.testing.assert_allclose(rotated, np.rot90(img, -turns), atol=1e-3)
+
+
+def test_rotated_integer_images_are_rounded_not_truncated():
+    img = np.random.default_rng(1).integers(-500, 500, size=(16, 24)).astype(np.int32)
+    exact = wfs_mod.rotate_image_jit(img.astype(np.float64), np.radians(30.0))
+    rotated = wfs_mod.rotate_image_jit(img, np.radians(30.0))
+    assert np.abs(rotated - exact).max() <= 0.5 + 1e-6
+
+
 def test_wavefront_sensor_basic(monkeypatch, tmp_path):
     from testsupport import private_stream
 
@@ -61,6 +79,23 @@ def test_wavefront_sensor_basic(monkeypatch, tmp_path):
     wfs.read = lambda block=False: np.ones((8, 8), dtype=np.int32)
     rot = wfs.rotate_image(10.0)
     assert rot.shape == (8, 8)
+
+
+def test_downsampling_drops_incomplete_blocks(monkeypatch):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(wfs_mod, "create_stream", private_stream)
+    conf = {"name": "w", "width": 11, "height": 10, "dark_count": 1, "functions": []}
+    wfs = wfs_mod.WavefrontSensor({**conf, "downsample_factor": 4})
+    frame = np.arange(110, dtype=np.uint16).reshape(10, 11)
+    wfs.data = frame
+    wfs.expose()
+    blocks = frame[:8, :8].reshape(2, 4, 2, 4).mean(axis=(1, 3))
+    np.testing.assert_array_equal(wfs.read(block=False), np.round(blocks))
+    wfs.close()
+
+    with pytest.raises(ValueError, match="downsample_factor 11 is larger"):
+        wfs_mod.WavefrontSensor({**conf, "downsample_factor": 11})
 
 
 @pytest.mark.parametrize("extra", [{"downsample_factor": 2}, {"rotation_angle": 30.0}])

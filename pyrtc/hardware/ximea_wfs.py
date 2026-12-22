@@ -8,10 +8,11 @@ interact with the device through the standard ``WavefrontSensor`` interface.
 
 import time
 
+from pyrtc.hardware import check_live_setting, release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
+from pyrtc.utils import require_optional
 from pyrtc.wavefront_sensor import WavefrontSensor
-from ximea import xiapi
 
 
 logger = get_logger(__name__)
@@ -36,13 +37,15 @@ class XIMEAWFS(WavefrontSensor):
         "gain",
     )
 
+    _acquiring = False
+
     def __init__(self, conf):
         try:
+            xiapi = require_optional("ximea.xiapi", "ximea", "XIMEAWFS")
             super().__init__(conf)
             self.cam = xiapi.Camera()
-            self.cam.open_device_by("XI_OPEN_BY_SN", conf["serial"])
+            self.cam.open_device_by("XI_OPEN_BY_SN", str(conf["serial"]))
 
-            self.downsampled_image = None
             if "bit_depth" in conf:
                 self.set_bit_depth(conf["bit_depth"])
             if "binning" in conf:
@@ -56,19 +59,25 @@ class XIMEAWFS(WavefrontSensor):
                 self.set_gain(conf["gain"])
 
             self.img = xiapi.Image()
+            # Return the newest frame, not the oldest one queued.
+            self.cam.set_param("recent_frame", 1)
             self.cam.start_acquisition()
+            self._acquiring = True
             self.logger.info("Initialized XIMEA wavefront sensor serial=%s", conf["serial"])
         except Exception:
             logger.exception("Failed to initialize XIMEA wavefront sensor")
+            self.close()
             raise
 
         return
 
     def set_roi(self, roi):
         try:
+            check_live_setting(self, "the ROI size", roi)
             super().set_roi(roi)
-            self.cam.set_param("width", self.roi_width)
-            self.cam.set_param("height", self.roi_height)
+            if not self._acquiring:
+                self.cam.set_param("width", self.roi_width)
+                self.cam.set_param("height", self.roi_height)
             self.cam.set_param("offset_x", self.roi_left)
             self.cam.set_param("offset_y", self.roi_top)
             self.logger.info("Applied XIMEA ROI %s", roi)
@@ -89,9 +98,10 @@ class XIMEAWFS(WavefrontSensor):
 
     def set_binning(self, binning):
         try:
+            check_live_setting(self, "the binning")
             super().set_binning(binning)
-            if self.binning == 2:
-                self.cam.set_param("downsampling", "XI_DWN_2x2")
+            if self.binning > 1:
+                self.cam.set_param("downsampling", f"XI_DWN_{self.binning}x{self.binning}")
             self.logger.info("Applied XIMEA binning=%s", self.binning)
         except Exception:
             self.logger.exception("Failed to apply XIMEA binning=%s", binning)
@@ -110,6 +120,7 @@ class XIMEAWFS(WavefrontSensor):
 
     def set_bit_depth(self, bit_depth):
         try:
+            check_live_setting(self, "the bit depth")
             super().set_bit_depth(bit_depth)
             if self.bit_depth > 8:
                 self.cam.set_param("imgdataformat", "XI_MONO16")
@@ -123,13 +134,6 @@ class XIMEAWFS(WavefrontSensor):
 
         self.cam.get_image(self.img)
 
-        # self.data = np.ndarray((self.img.width,self.img.height),
-        #                        buffer= self.img.get_image_data_raw(),
-        #                        dtype=np.uint16)
-        # if self.binning > 2:
-        #     # /2 is adjusted for on-chip binning
-        #     self.data = downsample_uint16_image_jit(self.img.get_image_data_numpy(), self.binning//2)
-        # else:
         # (height, width) frames: pyrtc's [y, x] image shape, no transpose.
         self.data = self.img.get_image_data_numpy()
         super().expose()
@@ -145,13 +149,11 @@ class XIMEAWFS(WavefrontSensor):
         finally:
             cam = getattr(self, "cam", None)
             if cam is not None:
-                try:
-                    time.sleep(1e-1)
-                    cam.stop_acquisition()
-                    cam.close_device()
-                    component_logger.info("Closed XIMEA wavefront sensor")
-                except Exception:
-                    component_logger.exception("Failed while closing XIMEA wavefront sensor")
+                time.sleep(1e-1)
+                release_device(
+                    component_logger, "the XIMEA camera", cam.stop_acquisition, cam.close_device
+                )
+                component_logger.info("Closed XIMEA wavefront sensor")
 
         return
 

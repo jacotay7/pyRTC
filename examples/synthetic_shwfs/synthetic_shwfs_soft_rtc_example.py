@@ -41,6 +41,7 @@ DEFAULT_STREAMS = [
     "psf_long",
     "strehl",
     "tiptilt",
+    "tiptilt_xy",
 ]
 
 
@@ -88,8 +89,8 @@ def ensure_synthetic_interaction_matrix(config: dict) -> Path:
     """Write the synthetic system's true response matrix as the loop IM.
 
     The synthetic WFS generates slopes as ``response @ (disturbance -
-    correction)``, so giving the loop that same response matrix lets the
-    integrator actually close the loop and converge.
+    correction)``, so the slopes a DM command produces are ``-response``. With
+    that IM the loop converges without a calibration.
     """
 
     from pyrtc.hardware.synthetic_systems import (
@@ -112,7 +113,7 @@ def ensure_synthetic_interaction_matrix(config: dict) -> Path:
     subap_spacing = int(slopes_conf["sub_ap_spacing"])
     num_regions = min(image_width, image_height) // subap_spacing
     layout = _default_wfc_layout(int(config["wfc"]["num_actuators"]))
-    interaction_matrix = build_synthetic_shwfs_response_matrix(num_regions, num_modes, layout)
+    interaction_matrix = -build_synthetic_shwfs_response_matrix(num_regions, num_modes, layout)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     save_calibration(output_path, interaction_matrix.astype(np.float32), "interaction_matrix")

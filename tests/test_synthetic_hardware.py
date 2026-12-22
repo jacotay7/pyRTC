@@ -1,4 +1,5 @@
 import importlib
+import types
 
 import numpy as np
 
@@ -96,6 +97,12 @@ def test_synthetic_science_camera_updates_strehl_from_signal(monkeypatch):
     assert high_strehl > low_strehl
     assert sharp_peak > blurred_peak
 
+    # Half the slopes are x, half y.
+    streams["signal"].write(np.repeat(np.float32([0.5, -0.25]), 16))
+    camera.expose()
+    gain = camera.tip_tilt_gain
+    np.testing.assert_allclose(streams["tiptilt_xy"].read(), [0.5 * gain, -0.25 * gain])
+
 
 def test_synthetic_shwfs_supports_downsampling(monkeypatch):
     """With downsample_factor D the raw frame is D x larger, and downsampling
@@ -139,3 +146,54 @@ def test_synthetic_shwfs_supports_downsampling(monkeypatch):
     assert binned_streams["wfs_raw"].read().shape == (64, 64)
     assert binned_streams["wfs"].read().shape == (32, 32)
     np.testing.assert_allclose(binned_streams["wfs"].read(), plain_streams["wfs"].read(), atol=1)
+
+
+def test_frame_rate_does_not_include_the_rendering_time(monkeypatch):
+    clock = {"now": 100.0}
+    sleeps = []
+
+    def _sleep(seconds):
+        sleeps.append(seconds)
+        clock["now"] += seconds + 0.0005  # a sleep overshoots a little
+
+    fake_time = types.SimpleNamespace(perf_counter=lambda: clock["now"], sleep=_sleep)
+    monkeypatch.setattr(synthetic_mod, "time", fake_time)
+
+    def _no_stream(name, gpu_device=None):
+        raise FileNotFoundError(name)
+
+    monkeypatch.setattr(synthetic_mod, "open_stream", _no_stream)
+    monkeypatch.setattr(wfs_mod, "create_stream", private_stream)
+    monkeypatch.setattr(science_mod, "create_stream", private_stream)
+    for cls, module in (
+        (synthetic_mod.SyntheticSHWFS, wfs_mod.WavefrontSensor),
+        (synthetic_mod.SyntheticScienceCamera, science_mod.ScienceCamera),
+    ):
+        conf = {
+            "name": "synthetic",
+            "width": 16,
+            "height": 16,
+            "dark_count": 1,
+            "integration": 1,
+            "frame_rate_hz": 100.0,
+            "functions": [],
+        }
+        sensor = cls(conf)
+        times = []
+
+        def _render(self, times=times):
+            clock["now"] += 0.006  # rendering and publishing
+            times.append(clock["now"])
+
+        monkeypatch.setattr(module, "expose", _render)
+        for _ in range(11):
+            sensor.expose()
+        np.testing.assert_allclose((times[-1] - times[0]) / 10, 0.01, rtol=1e-6)
+
+        # After a long stall the source starts again instead of bursting.
+        clock["now"] += 5.0
+        sleeps.clear()
+        for _ in range(3):
+            sensor.expose()
+        assert len(sleeps) == 2
+        sensor.close()

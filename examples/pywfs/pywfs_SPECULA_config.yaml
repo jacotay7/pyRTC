@@ -88,6 +88,7 @@ psf:
     psf_long: psf_long
     strehl: strehl
     tiptilt: tiptilt
+    tiptilt_xy: tiptilt_xy
   functions:
   - expose
   - integrate

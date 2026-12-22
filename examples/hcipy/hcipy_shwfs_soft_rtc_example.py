@@ -51,6 +51,7 @@ DEFAULT_STREAMS = [
     "psf_long",
     "strehl",
     "tiptilt",
+    "tiptilt_xy",
 ]
 
 

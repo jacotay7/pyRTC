@@ -6,35 +6,19 @@ both open-loop correction by writing directly to the wavefront-corrector shared
 memory and closed-loop correction by perturbing reference slopes.
 """
 
-import argparse
-import os
-import sys
-import time
-
 import numpy as np
 
 from pyrtc.calibration import read_calibration_array, save_calibration
 from pyrtc.logging_utils import get_logger
 from pyrtc.optimizer import Optimizer
-from pyrtc.rpc import Listener
 from pyrtc.streams import open_stream
 from pyrtc.utils import (
     get_tmp_filepath,
-    read_yaml_file,
     set_from_config,
-    set_affinity_and_priority,
 )
 
 
 logger = get_logger(__name__)
-
-
-def _input_stream_name(conf, stream_name: str) -> str:
-    mapping = conf.get("input_streams", {}) if isinstance(conf.get("input_streams"), dict) else {}
-    value = mapping.get(stream_name, stream_name)
-    if isinstance(value, dict):
-        value = value.get("shm", value.get("name", stream_name))
-    return str(value)
 
 
 class NCPAOptimizer(Optimizer):
@@ -49,12 +33,13 @@ class NCPAOptimizer(Optimizer):
 
     def __init__(self, conf, loop, slopes) -> None:
         try:
+            super().__init__(conf)
             self.loop = loop
             self.slopes = slopes
-            self.wfc_shm = open_stream(_input_stream_name(conf, "wfc"))
+            self.wfc_shm = open_stream(self.input_stream_name("wfc"))
             self.wfc_dims = tuple(self.wfc_shm.shape)
             self.wfc_dtype = np.dtype(self.wfc_shm.dtype)
-            self.strehl_shm = open_stream(_input_stream_name(conf, "strehl"), readonly=True)
+            self.strehl_shm = open_stream(self.input_stream_name("strehl"), readonly=True)
             self.start_mode = set_from_config(conf, "start_mode", 0)
             self.end_mode = set_from_config(conf, "end_mode", 20)
             self.correction_mag = set_from_config(conf, "correction_mag", 2e-3)
@@ -63,8 +48,6 @@ class NCPAOptimizer(Optimizer):
             self.orig_ref_slopes = None
             self.valid_sub_aps = None
             self.im = None
-
-            super().__init__(conf)
             self.register_input_stream("strehl", self.strehl_shm)
             self.register_output_stream("wfc", self.wfc_shm)
             self.logger.info(
@@ -82,15 +65,26 @@ class NCPAOptimizer(Optimizer):
         try:
             self.apply_trial(trial)
 
-            result = np.empty(self.num_reads)
-            for i in range(self.num_reads):
-                result[i] = self.strehl_shm.read_new()
-            score = np.mean(result)
+            score = self._average_new(
+                lambda: self._read_new("strehl", self.strehl_shm), self.num_reads
+            )
             self.logger.info("Evaluated NCPA trial score=%s", score)
             return score
         except Exception:
             self.logger.exception("Failed while evaluating NCPA trial")
             raise
+
+    def save_state(self):
+        # In closed loop the trials change the reference slopes, which reload
+        # from their file; in open loop, the corrector command.
+        return None if self.is_cl else np.array(self.wfc_shm.read(), copy=True)
+
+    def restore_state(self, state):
+        if self.is_cl:
+            self.slopes.set_property("ref_slopes_file", self.ref_slopes_file)
+            self.slopes.run("load_ref_slopes")
+        else:
+            self.write_stream("wfc", state)
 
     def apply_trial(self, trial):
         try:
@@ -173,35 +167,3 @@ class NCPAOptimizer(Optimizer):
             self.logger.exception("Failed during NCPA optimization")
             raise
         return
-
-
-if __name__ == "__main__":
-    # Prevents camera output from messing with communication
-    original_stdout = sys.stdout
-    sys.stdout = open(os.devnull, "w")
-
-    # Create argument parser
-    parser = argparse.ArgumentParser(description="Read a config file from the command line.")
-
-    # Add command-line argument for the config file
-    parser.add_argument("-c", "--config", required=True, help="Path to the config file")
-    parser.add_argument("-p", "--port", required=True, help="Port for communication")
-
-    # Parse command-line arguments
-    args = parser.parse_args()
-
-    conf = read_yaml_file(args.config)["optimizer"]
-
-    pid = os.getpid()
-    set_affinity_and_priority("main", conf["affinity"])
-
-    component = NCPAOptimizer(conf=conf)
-    component.start()
-
-    # Go back to communicating with the main program through stdout
-    sys.stdout = original_stdout
-
-    listener = Listener(component, port=int(args.port))
-    while listener.running:
-        listener.listen()
-        time.sleep(1e-3)

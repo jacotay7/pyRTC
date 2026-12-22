@@ -45,19 +45,20 @@ def test_ximea_wfs_init_and_controls(monkeypatch):
     fake_xiapi = types.SimpleNamespace(Camera=_Camera, Image=_Image)
     fake_ximea = types.SimpleNamespace(xiapi=fake_xiapi)
     monkeypatch.setitem(sys.modules, "ximea", fake_ximea)
+    monkeypatch.setitem(sys.modules, "ximea.xiapi", fake_xiapi)
 
     sys.modules.pop("pyrtc.hardware.ximea_wfs", None)
     module = importlib.import_module("pyrtc.hardware.ximea_wfs")
 
     conf = {
         "name": "wfs",
-        "serial": "123",
+        "serial": 123,  # as YAML reads an unquoted serial number
         "width": 8,
         "height": 8,
         "dark_count": 1,
         "functions": [],
         "bit_depth": 16,
-        "binning": 2,
+        "binning": 4,
         "exposure": 100,
         "left": 1,
         "top": 2,
@@ -67,11 +68,26 @@ def test_ximea_wfs_init_and_controls(monkeypatch):
     cam = module.XIMEAWFS(conf)
     assert cam.cam.opened == ("XI_OPEN_BY_SN", "123")
     assert cam.cam.started is True
+    assert cam.cam.params["downsampling"] == "XI_DWN_4x4"
     assert cam.cam.params["width"] == 8
     assert cam.cam.params["height"] == 8
     assert cam.cam.params["offset_x"] == 1
     assert cam.cam.params["offset_y"] == 2
     assert cam.cam.params["gain"] == 3
+    assert cam.cam.params["recent_frame"] == 1
+
+    # Once acquiring, the ROI can move but not change size.
+    cam.cam.params.clear()
+    cam.set_roi([8, 8, 5, 6])
+    assert cam.cam.params == {"offset_x": 5, "offset_y": 6}
+    for change in (
+        lambda: cam.set_roi([4, 8, 0, 0]),
+        lambda: cam.set_binning(1),
+        lambda: cam.set_bit_depth(8),
+    ):
+        with pytest.raises(RuntimeError, match="while the camera is acquiring"):
+            change()
+    assert cam.cam.params == {"offset_x": 5, "offset_y": 6}
     cam.__del__()
     assert cam.cam.stopped is True
     assert cam.cam.closed is True
@@ -107,6 +123,7 @@ def test_spinnaker_science_camera_init_and_controls(monkeypatch):
                 Gamma=_Node(),
                 PixelFormat=_Node(),
             )
+            self.tl_stream_nodes = types.SimpleNamespace(StreamBufferHandlingMode=_Node())
             self.started = False
             self.ended = False
             self.deinited = False
@@ -174,10 +191,100 @@ def test_spinnaker_science_camera_init_and_controls(monkeypatch):
     assert cam.camera.camera_nodes.OffsetX.value == 1
     assert cam.camera.camera_nodes.OffsetY.value == 2
     assert cam.camera.camera_nodes.Gain.value == 3
+    assert cam.camera.tl_stream_nodes.StreamBufferHandlingMode.value == "NewestOnly"
+
+    cam.camera.camera_nodes.Width.value = None
+    cam.set_roi([8, 8, 5, 6])
+    assert cam.camera.camera_nodes.OffsetX.value == 5
+    assert cam.camera.camera_nodes.Width.value is None  # locked while acquiring
+    for change in (
+        lambda: cam.set_roi([4, 8, 0, 0]),
+        lambda: cam.set_binning(1),
+        lambda: cam.set_bit_depth(8),
+    ):
+        with pytest.raises(RuntimeError, match="while the camera is acquiring"):
+            change()
     cam.__del__()
     assert cam.camera.ended is True
     assert cam.camera.deinited is True
     assert cam.camera.released is True
+
+
+def test_ximea_and_spinnaker_release_the_camera_when_the_constructor_fails(monkeypatch):
+    """A camera refuses to stop before it started acquiring; it must still be closed."""
+
+    from testsupport import private_stream
+
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.wavefront_sensor"), "create_stream", private_stream
+    )
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.science_camera"), "create_stream", private_stream
+    )
+    released = []
+
+    def _refuse(*_args, **_kwargs):
+        raise RuntimeError("rejected")
+
+    class _XiCamera:
+        set_param = stop_acquisition = _refuse
+
+        def open_device_by(self, mode, serial):
+            pass
+
+        def close_device(self):
+            released.append("ximea")
+
+    fake_xiapi = types.SimpleNamespace(Camera=_XiCamera, Image=object)
+    monkeypatch.setitem(sys.modules, "ximea", types.SimpleNamespace(xiapi=fake_xiapi))
+    monkeypatch.setitem(sys.modules, "ximea.xiapi", fake_xiapi)
+    sys.modules.pop("pyrtc.hardware.ximea_wfs", None)
+    ximea = importlib.import_module("pyrtc.hardware.ximea_wfs")
+    # Holding the exception keeps the component alive, so __del__ cannot help.
+    with pytest.raises(RuntimeError, match="rejected") as ximea_error:
+        ximea.XIMEAWFS(
+            {"name": "wfs", "serial": "1", "width": 8, "height": 8, "gain": 3, "functions": []}
+        )
+    assert released == ["ximea"]
+
+    node = types.SimpleNamespace(set_node_value=_refuse, set_node_value_from_str=_refuse)
+
+    class _SpinCamera:
+        camera_nodes = types.SimpleNamespace(ExposureAuto=node)
+        end_acquisition = _refuse
+
+        def init_cam(self):
+            pass
+
+        def deinit_cam(self):
+            released.append("deinit")
+
+        def release(self):
+            released.append("release")
+
+    class _CameraList:
+        @staticmethod
+        def create_from_system(system, update_cams=True, update_interfaces=True):
+            return types.SimpleNamespace(create_camera_by_index=lambda index: _SpinCamera())
+
+    monkeypatch.setitem(sys.modules, "rotpy.camera", types.SimpleNamespace(CameraList=_CameraList))
+    monkeypatch.setitem(sys.modules, "rotpy.system", types.SimpleNamespace(SpinSystem=object))
+    sys.modules.pop("pyrtc.hardware.spinnaker_science_cam", None)
+    spinnaker = importlib.import_module("pyrtc.hardware.spinnaker_science_cam")
+    with pytest.raises(RuntimeError, match="rejected") as spinnaker_error:
+        spinnaker.SpinnakerScienceCamera(
+            {
+                "name": "psf",
+                "index": 0,
+                "width": 8,
+                "height": 8,
+                "dark_count": 1,
+                "integration": 1,
+                "functions": [],
+            }
+        )
+    assert released == ["ximea", "deinit", "release"]
+    del ximea_error, spinnaker_error
 
 
 def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
@@ -225,6 +332,7 @@ def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
 
     fake_xiapi = types.SimpleNamespace(Camera=_XiCamera, Image=_XiImage)
     monkeypatch.setitem(sys.modules, "ximea", types.SimpleNamespace(xiapi=fake_xiapi))
+    monkeypatch.setitem(sys.modules, "ximea.xiapi", fake_xiapi)
     sys.modules.pop("pyrtc.hardware.ximea_wfs", None)
     ximea = importlib.import_module("pyrtc.hardware.ximea_wfs")
     wfs = ximea.XIMEAWFS(
@@ -263,7 +371,7 @@ def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
         def get_next_image(self, timeout=5):
             # Spinnaker hands over the row-major (Height, Width) buffer.
             data = hot_pixel_frame().tobytes()
-            return types.SimpleNamespace(get_image_data=lambda: data)
+            return types.SimpleNamespace(get_image_data=lambda: data, release=lambda: None)
 
     class _CameraList:
         @staticmethod
@@ -290,6 +398,83 @@ def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
         short = np.asarray(camera._stream_object("psf_short").read())
         assert short.shape == ORIENTATION_FRAME_SHAPE
         assert np.unravel_index(np.argmax(short), short.shape) == ORIENTATION_HOT_PIXEL
+    finally:
+        camera.close()
+
+
+def test_spinnaker_frame_formats_timeout_and_release(monkeypatch):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.science_camera"), "create_stream", private_stream
+    )
+    nodes, released = {}, []
+    current = {"buffer": None}
+
+    class _Nodes:
+        def __getattr__(self, name):
+            def _set(value, verify=False):
+                nodes[name] = value
+
+            return types.SimpleNamespace(set_node_value=_set, set_node_value_from_str=_set)
+
+    class _Camera:
+        camera_nodes = _Nodes()
+
+        def init_cam(self):
+            pass
+
+        begin_acquisition = end_acquisition = deinit_cam = release = init_cam
+
+        def get_next_image(self, timeout=None):
+            if current["buffer"] is None:
+                return None  # what rotpy returns on a timeout
+            return types.SimpleNamespace(
+                get_image_data=lambda: bytearray(current["buffer"]),
+                release=lambda: released.append(True),
+            )
+
+    class _CameraList:
+        @staticmethod
+        def create_from_system(system, update_cams=True, update_interfaces=True):
+            return types.SimpleNamespace(create_camera_by_index=lambda index: _Camera())
+
+    monkeypatch.setitem(sys.modules, "rotpy.camera", types.SimpleNamespace(CameraList=_CameraList))
+    monkeypatch.setitem(sys.modules, "rotpy.system", types.SimpleNamespace(SpinSystem=object))
+    sys.modules.pop("pyrtc.hardware.spinnaker_science_cam", None)
+    module = importlib.import_module("pyrtc.hardware.spinnaker_science_cam")
+    camera = module.SpinnakerScienceCamera(
+        {
+            "name": "psf",
+            "index": 0,
+            "width": 4,
+            "height": 3,
+            "dark_count": 1,
+            "integration": 1,
+            "bit_depth": 12,
+            "binning": 2,
+            "functions": [],
+        }
+    )
+    try:
+        assert nodes["PixelFormat"] == "Mono12"
+        assert nodes["BinningHorizontal"] == nodes["BinningVertical"] == 2
+
+        for count, dtype in enumerate((np.uint8, np.uint16), start=1):
+            frame = np.arange(12, dtype=dtype).reshape(3, 4)
+            current["buffer"] = frame.tobytes()
+            camera.expose()
+            np.testing.assert_array_equal(camera.data, frame)
+            assert camera.data.dtype == np.uint16
+            assert len(released) == count
+
+        current["buffer"] = bytes(18)  # 12-bit packed
+        with pytest.raises(ValueError, match="18 bytes"):
+            camera.expose()
+        assert len(released) == 3
+        current["buffer"] = None
+        with pytest.raises(TimeoutError, match="no frame"):
+            camera.expose()
     finally:
         camera.close()
 
@@ -334,6 +519,9 @@ def test_alpao_dm_init_and_layout(monkeypatch, tmp_path):
         "functions": [],
     }
 
+    with pytest.raises(ValueError, match="num_actuators is 100, but .* has 97"):
+        module.ALPAODM({**conf, "num_actuators": 100})
+
     dm = module.ALPAODM(conf)
     assert dm.layout.shape == (11, 11)
     xx, yy = np.meshgrid(np.arange(11), np.arange(11))
@@ -342,6 +530,43 @@ def test_alpao_dm_init_and_layout(monkeypatch, tmp_path):
     assert dm.CAP == 0.5
     dm.__del__()
     assert dm.dm.reset is True
+
+
+def test_alpao_dm_is_reset_when_the_constructor_fails(monkeypatch, tmp_path):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.wavefront_corrector"), "create_stream", private_stream
+    )
+    resets = []
+
+    class _DM:
+        def __init__(self, serial):
+            pass
+
+        def Get(self, key):
+            return 97
+
+        def Reset(self):
+            resets.append(True)
+
+    monkeypatch.setitem(sys.modules, "Lib64.asdk", types.SimpleNamespace(DM=_DM))
+    module = importlib.import_module("pyrtc.hardware.alpao_dm")
+    layout_file = tmp_path / "layout.npy"
+    np.save(layout_file, np.ones((4, 4), dtype=bool))
+    with pytest.raises(ValueError, match="layout_file has 16") as error:
+        module.ALPAODM(
+            {
+                "name": "wfc",
+                "serial": "BAX123",
+                "num_actuators": 97,
+                "num_modes": 4,
+                "layout_file": str(layout_file),
+                "functions": [],
+            }
+        )
+    assert resets == [True]
+    del error
 
 
 @pytest.mark.parametrize("count", [69, 97, 241, 468, 820])
@@ -412,6 +637,89 @@ def test_alpao_module_imports_without_sdk_and_honours_layout_and_sdk_path(monkey
             sys.modules.pop(name, None)
 
 
+def _install_fake_pipython(monkeypatch):
+    calls = []
+
+    class _GCSDevice:
+        axes = ["1", "2"]
+
+        def EnumerateUSB(self):
+            return ["PI E-727 SN 0111", "PI E-727 SN 0222"]
+
+        def HasWSL(self):
+            return True
+
+        def __getattr__(self, name):  # record every other GCS command
+            return lambda *args, **kwargs: calls.append((name, args, kwargs))
+
+    pitools = types.SimpleNamespace(
+        waitonready=lambda *a: None,
+        waitontarget=lambda *a: None,
+        waitonautozero=lambda *a: calls.append(("waitonautozero", (), {})),
+    )
+    monkeypatch.setitem(
+        sys.modules, "pipython", types.SimpleNamespace(GCSDevice=_GCSDevice, pitools=pitools)
+    )
+    monkeypatch.setitem(sys.modules, "pipython.pitools", pitools)
+    sys.modules.pop("pyrtc.hardware.pi_modulator", None)
+    return importlib.import_module("pyrtc.hardware.pi_modulator"), calls
+
+
+def _pi_conf(tmp_path, **extra):
+    return {
+        "name": "modulator",
+        "lib_folder": str(tmp_path),
+        "digital_freq": 20000,
+        "frequency": 200,
+        "amplitude": 0.9,
+        "relative_amplitude": 2.0,
+        "offset_x": 10,
+        "offset_y": 20,
+        "phase_offset": 0,
+        "servos_on": True,
+        "auto_zero": True,
+        **extra,
+    }
+
+
+def test_pi_modulator_circle_position_and_disconnect(monkeypatch, tmp_path):
+    module, calls = _install_fake_pipython(monkeypatch)
+    modulator = module.PIModulator(_pi_conf(tmp_path, serial="0222"))
+    names = [name for name, _args, _kwargs in calls]
+    assert ("ConnectUSB", ("PI E-727 SN 0222",), {}) in calls
+    # The stage is still moving after ATZ returns; the circle waits for it.
+    assert names.index("ATZ") < names.index("waitonautozero") < names.index("WAV_SIN_P")
+
+    # Each wave runs from offset to offset + amplitude, centred on offset_x / offset_y.
+    waves = [kwargs for name, _args, kwargs in calls if name == "WAV_SIN_P"]
+    centres = [wave["offset"] + wave["amplitude"] / 2 for wave in waves]
+    assert centres == pytest.approx([10, 20])
+    assert [wave["amplitude"] for wave in waves] == pytest.approx([0.9, 1.8])
+
+    calls.clear()
+    modulator.set_position((1.9, 2.9))
+    assert [args for name, args, _kwargs in calls if name == "MOV"] == [("1", 1.9), ("2", 2.9)]
+
+    modulator.start()
+    modulator.close()
+    modulator.close()
+    assert calls[-2:] == [("WGO", ((1, 2),), {"mode": [0, 0]}), ("CloseConnection", (), {})]
+
+
+def test_pi_modulator_disconnects_when_the_constructor_fails(monkeypatch, tmp_path):
+    module, calls = _install_fake_pipython(monkeypatch)
+    # Holding the exception keeps the component alive, so __del__ cannot help.
+    with pytest.raises(KeyError, match="servos_on") as error:
+        conf = _pi_conf(tmp_path)
+        del conf["servos_on"]
+        module.PIModulator(conf)
+    assert calls[-1][0] == "CloseConnection"
+    del error
+
+    with pytest.raises(RuntimeError, match="serial '0333'"):
+        module.PIModulator(_pi_conf(tmp_path, serial="0333"))
+
+
 @pytest.mark.parametrize(
     ("symbol_name", "module_name", "missing_dependency"),
     [
@@ -442,6 +750,39 @@ def test_hardware_lazy_import_reports_missing_dependency(
     message = str(excinfo.value)
     assert f"Unable to import pyrtc.hardware.{symbol_name}" in message
     assert missing_dependency in message
+
+
+@pytest.mark.parametrize(
+    ("symbol_name", "module_name", "sdk", "extra"),
+    [
+        ("XIMEAWFS", "ximea_wfs", "ximea", "ximea"),
+        ("SpinnakerScienceCamera", "spinnaker_science_cam", "rotpy", "spinnaker"),
+        ("PIModulator", "pi_modulator", "pipython", "pi"),
+    ],
+)
+def test_vendor_sdk_is_imported_only_when_an_adapter_is_built(
+    monkeypatch, symbol_name, module_name, sdk, extra
+):
+    from testsupport import private_stream
+
+    for core in ("pyrtc.wavefront_sensor", "pyrtc.science_camera"):
+        monkeypatch.setattr(importlib.import_module(core), "create_stream", private_stream)
+    for name in [name for name in sys.modules if name.split(".")[0] == sdk]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, sdk, None)  # makes the import raise ImportError
+    sys.modules.pop(f"pyrtc.hardware.{module_name}", None)
+    adapter = getattr(importlib.import_module(f"pyrtc.hardware.{module_name}"), symbol_name)
+
+    conf = {
+        "name": "adapter",
+        "width": 8,
+        "height": 8,
+        "dark_count": 1,
+        "integration": 1,
+        "functions": [],
+    }
+    with pytest.raises(ImportError, match=rf"{symbol_name} needs .*pyrtcao\[{extra}\]"):
+        adapter(conf)
 
 
 def _oopao_conf():
@@ -1486,6 +1827,45 @@ def test_specula_standalone_bridge_exposes_frames_and_updates_dm(monkeypatch):
     assert dm.M2C.shape == (dm.num_actuators, dm.num_modes)
 
 
+def test_specula_wfc_2d_is_written_once_per_command_in_actuator_order(monkeypatch):
+    _install_fake_specula(monkeypatch)
+    sys.modules.pop("pyrtc.hardware.specula_interface", None)
+    module = importlib.import_module("pyrtc.hardware.specula_interface")
+    sim = module.SPECULAInterface(_specula_conf(), param=_specula_param())
+    _wfs, dm, _psf = sim.get_hardware()
+    try:
+        # Actuators of a ring-ordered DM do not follow the rows of the layout.
+        rows, cols = np.array([1, 0, 1, 0]), np.array([1, 0, 0, 1])
+        dm.display_sites = (rows, cols)
+        dm.set_m2c(np.eye(4, dtype=np.float32))
+        stream = dm._stream_object("wfc_2d")
+        count = stream.count
+        dm.write(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+        dm.send_to_hardware()
+        assert stream.count == count + 1
+        np.testing.assert_array_equal(stream.read(), [[2.0, 4.0], [3.0, 1.0]])
+    finally:
+        sim.close()
+
+
+def test_closing_a_standalone_specula_bridge_closes_its_components(monkeypatch):
+    _install_fake_specula(monkeypatch)
+    sys.modules.pop("pyrtc.hardware.specula_interface", None)
+    module = importlib.import_module("pyrtc.hardware.specula_interface")
+    conf = _specula_conf()
+    conf["wfs"]["functions"] = ["expose"]
+    sim = module.SPECULAInterface(conf, param=_specula_param())
+    wfs, dm, _psf = sim.get_hardware()
+    wfs.start()
+    sim.close(2.0)
+    try:
+        assert not any(thread.is_alive() for thread in wfs.work_threads)
+        assert wfs._closed and dm._closed
+        sim.close()  # idempotent
+    finally:
+        wfs.close()
+
+
 def test_specula_standalone_bridge_honours_use_atmosphere(monkeypatch):
     _install_fake_specula(monkeypatch)
 
@@ -1654,6 +2034,9 @@ def test_oopao_interface_accepts_prebuilt_objects(monkeypatch):
     assert sim.context.dm is dm
     assert sim.context.wfs is wfs
 
+    sim.close()
+    assert all(component._closed for component in sim.get_hardware())
+
 
 def test_oopao_interface_requires_param_or_objects(monkeypatch):
     module, _, _, _, _, _ = _install_fake_oopao(monkeypatch)
@@ -1776,6 +2159,32 @@ def test_oopao_wfs_static_dm_does_not_accumulate_without_atmosphere(monkeypatch)
 
     assert np.array_equal(first, second)
     assert np.all(first == 8)
+
+    # A frame brighter than uint16 saturates instead of wrapping to a dark one.
+    fake_context.dm.OPD = np.full((2, 2), 20000.0)
+    sensor.expose()
+    assert np.all(sensor.data == 65535)
+
+
+def test_specula_wfs_frame_saturates_instead_of_wrapping():
+    import threading
+
+    module = importlib.import_module("pyrtc.hardware.specula_interface")
+    pixels = np.array([[-3.0, 100.0], [65535.0, 70000.0]], dtype=np.float32)
+    context = types.SimpleNamespace(
+        _lock=threading.Lock(),
+        _step_locked=lambda: None,
+        _bindings=types.SimpleNamespace(cpu_array=lambda array: array),
+        detector=types.SimpleNamespace(
+            outputs={"out_pixels": types.SimpleNamespace(pixels=pixels)}
+        ),
+    )
+    owner = next(cls for cls in vars(module).values() if hasattr(cls, "capture_wfs"))
+
+    frame = owner.capture_wfs(context)
+
+    assert frame.dtype == np.uint16
+    np.testing.assert_array_equal(frame, [[0, 100], [65535, 65535]])
 
 
 def _oopao_param():
