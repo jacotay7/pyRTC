@@ -1,12 +1,16 @@
 """Tests for the hard-RTC RPC message protocol (pyrtc.rpc)."""
 
 import os
+import socket
+import threading
+import time
 
 import numpy as np
 import pytest
 
 import pyrtc.rpc as rpc
 from pyrtc.logging_utils import configure_logging
+from pyrtc.manager import _find_free_port
 from pyrtc.rpc import Listener, PROTOCOL_VERSION, _coerce_property_value, HardwareLauncher
 
 
@@ -300,7 +304,7 @@ class _FakeSocket:
 
 
 def test_launcher_run_honors_per_call_timeout(monkeypatch):
-    launcher = HardwareLauncher("dummy.py", "c.yaml", 9999)
+    launcher = HardwareLauncher("dummy.py", "c.yaml", 9999, timeout=0.25)
     launcher.running = True
     launcher.process_socket = _FakeSocket()
     sent = []
@@ -312,8 +316,11 @@ def test_launcher_run_honors_per_call_timeout(monkeypatch):
     assert sent[0]["type"] == "run"
     assert sent[0]["args"] == []
     assert sent[0]["protocol"] == PROTOCOL_VERSION
-    # timeout applied for the call, then restored
-    assert launcher.process_socket.timeouts == [60.0, 0.25]
+    assert launcher.process_socket.timeouts[-1] == pytest.approx(60.0, abs=1.0)
+
+    # it held for that call only
+    launcher.run("start")
+    assert launcher.process_socket.timeouts[-1] == pytest.approx(0.25, abs=0.2)
 
 
 def test_launcher_surfaces_child_error_message():
@@ -415,8 +422,7 @@ def test_health_check_degraded_when_rpc_fails():
     health = launcher.health_check(timeout=0.5)
 
     assert health["state"] == "degraded"
-    # the per-call timeout was applied and restored
-    assert launcher.process_socket.timeouts == [0.5, 0.25]
+    assert launcher.process_socket.timeouts == [pytest.approx(0.5, abs=0.2)]
 
 
 def test_health_check_degraded_when_component_not_running():
@@ -466,7 +472,7 @@ def _connected_listener(hardware):
     listener = _listener(hardware)
     rtc_side, child_side = socket_module.socketpair()
     listener.RTCsocket = child_side
-    listener._read_buffer = ""
+    listener._reader = rpc._JsonReader()
     return listener, rtc_side
 
 
@@ -478,7 +484,7 @@ def test_listener_listen_round_trip_over_socket():
             rtc_side, {"type": "get", "property": "gain", "protocol": PROTOCOL_VERSION}
         )
         listener.listen()
-        reply, _ = rpc._socket_read_json(rtc_side, "")
+        reply = rpc._JsonReader().read(rtc_side)
         assert reply["status"] == "OK"
         assert reply["property"] == 0.1
     finally:
@@ -495,6 +501,175 @@ def test_listener_stops_when_rtc_disconnects():
         assert listener.running is False
     finally:
         listener.RTCsocket.close()
+
+
+class _Child(_Hardware):
+    def __init__(self):
+        super().__init__()
+        self.running = True
+        self.flat = np.zeros(3, dtype=np.float32)
+        self.pixels = np.zeros(2, dtype=np.int32)
+        self.stats = {"saturated": np.int64(3), "per_axis": [np.float32(0.5)]}
+        self.release = threading.Event()
+
+    def wait_for_release(self):
+        self.release.wait(10.0)
+        return "late"
+
+    def save(self, count, *, label=""):
+        return [count, label]
+
+
+@pytest.fixture
+def connected():
+    """A launcher talking to a real listener over a socket pair."""
+    hardware = _Child()
+    listener, rtc_side = _connected_listener(hardware)
+    launcher = HardwareLauncher("dummy.py", "c.yaml", 9999, timeout=5.0)
+    launcher.running = True
+    launcher.process = _FakeProcess(exit_code=None)
+    launcher.process_socket = rtc_side
+
+    def serve():
+        while listener.running:
+            listener.listen()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    yield launcher, hardware
+    hardware.release.set()
+    launcher.close()
+    thread.join(5.0)
+    listener.RTCsocket.close()
+    assert not thread.is_alive()
+
+
+def test_late_reply_does_not_answer_the_next_request(connected):
+    launcher, hardware = connected
+    assert launcher.run("wait_for_release", timeout=0.05) == -1
+    assert "timed out" in launcher.last_error
+    hardware.release.set()
+
+    assert launcher.get_property("gain") == 0.1
+    assert launcher.get_property("running") is True
+
+
+def test_message_split_by_a_timeout_is_not_lost():
+    left, right = socket.socketpair()
+    try:
+        right.settimeout(0.05)
+        reader = rpc._JsonReader()
+        left.sendall(b'{"status": "O')
+        with pytest.raises(TimeoutError):
+            reader.read(right)
+        left.sendall(b'K"}\n')
+        assert reader.read(right) == {"status": "OK"}
+    finally:
+        left.close()
+        right.close()
+
+
+def test_malformed_line_is_consumed_once():
+    listener, rtc_side = _connected_listener(_Hardware())
+    try:
+        rtc_side.sendall(b'not json\n{"type": "get", "property": "gain", "id": 7}\n')
+        listener.listen()
+        listener.listen()
+        replies = rpc._JsonReader()
+        assert replies.read(rtc_side)["status"] == "BAD"
+        reply = replies.read(rtc_side)
+        assert (reply["id"], reply["property"]) == (7, 0.1)
+    finally:
+        rtc_side.close()
+        listener.RTCsocket.close()
+
+
+def test_numpy_properties_travel_over_rpc(connected):
+    launcher, hardware = connected
+    assert launcher.get_property("flat") == [0.0, 0.0, 0.0]
+    assert launcher.get_property("stats") == {"saturated": 3, "per_axis": [0.5]}
+    # An object JSON cannot carry fails that request only.
+    assert launcher.get_property("release") == -1
+    assert launcher.get_property("gain") == 0.1
+
+    assert launcher.set_property("flat", np.array([1.0, 2.0, 3.0])) == 1
+    assert isinstance(hardware.flat, np.ndarray)
+    assert hardware.flat.dtype == np.float32
+    assert hardware.flat.tolist() == [1.0, 2.0, 3.0]
+
+
+def test_run_passes_keyword_arguments(connected):
+    launcher, _hardware = connected
+    assert launcher.run("save", 3, label="dark", timeout=2.0) == [3, "dark"]
+
+
+def test_raise_errors_replaces_the_minus_one_result(connected):
+    launcher, _hardware = connected
+    launcher.raise_errors = True
+    with pytest.raises(rpc.RpcError, match="hardware fault"):
+        launcher.run("boom")
+
+
+def test_health_check_leaves_a_long_call_alone(connected):
+    """A poll during a long call neither waits for it nor changes its timeout."""
+    launcher, hardware = connected
+    results = []
+    call = threading.Thread(
+        target=lambda: results.append(launcher.run("wait_for_release", timeout=600.0))
+    )
+    call.start()
+    while not launcher.busy:
+        time.sleep(0.001)
+    start = time.monotonic()
+    health = launcher.health_check(timeout=0.25)
+    assert time.monotonic() - start < 0.2
+    assert health["state"] == "running"
+    hardware.release.set()
+    call.join(5.0)
+    assert results == ["late"]
+
+    launcher.timeout = 0.25
+    assert launcher.get_property("gain") == 0.1
+    assert launcher.process_socket.gettimeout() <= 0.25
+
+
+@pytest.mark.parametrize(
+    "current, incoming",
+    [(1, 0.5), (np.int32(1), 0.5), (np.zeros(3), [1.0]), (np.zeros(2, dtype=int), [0.5, 1.0])],
+)
+def test_coerce_property_value_rejects_lossy_values(current, incoming):
+    with pytest.raises(ValueError):
+        _coerce_property_value(current, incoming)
+
+
+def test_child_that_prints_a_lot_does_not_block(tmp_path):
+    script = tmp_path / "chatty.py"
+    script.write_text(
+        "import sys\n"
+        "from pyrtc.rpc import Listener\n"
+        "class H:\n"
+        "    name = 'chatty'\n"
+        "    def spam(self):\n"
+        "        print('x' * 300_000, flush=True)\n"
+        "        return 'done'\n"
+        "    def close(self):\n"
+        "        pass\n"
+        "listener = Listener(H(), int(sys.argv[4]))\n"
+        "while listener.running:\n"
+        "    listener.listen()\n",
+        encoding="utf-8",
+    )
+    launcher = HardwareLauncher(str(script), "unused.yaml", _find_free_port(), timeout=5.0)
+    launcher.launch()
+    process = launcher.process
+    try:
+        assert launcher.run("spam") == "done"
+        launcher.shutdown()
+        process.wait(10.0)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(10.0)
 
 
 def test_hardware_launcher_write_and_read():
@@ -535,12 +710,12 @@ def test_hardware_launcher_inherits_logging_env(monkeypatch, tmp_path):
 
     class _DummySocket:
         def settimeout(self, timeout):
-            captured["timeout"] = timeout
+            pass
 
         def connect(self, address):
             captured["address"] = address
 
-    def _fake_popen(command, stdin=None, stdout=None, text=None, bufsize=None, env=None):
+    def _fake_popen(command, stdin=None, env=None):
         captured["command"] = command
         captured["env"] = env
         return _DummyProcess()
@@ -570,7 +745,7 @@ def test_hardware_launcher_keeps_user_thread_settings(monkeypatch):
         def connect(self, address):
             pass
 
-    def _fake_popen(command, stdin=None, stdout=None, text=None, bufsize=None, env=None):
+    def _fake_popen(command, stdin=None, env=None):
         captured["env"] = env
         return object()
 

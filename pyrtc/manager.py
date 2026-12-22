@@ -409,6 +409,8 @@ class HardComponentRuntime(BaseComponentRuntime):
         launcher = getattr(self, "launcher", None)
         if launcher is None or self.state not in {"running", "degraded"}:
             return None
+        if getattr(launcher, "busy", False):
+            return None  # a long call is running; do not queue behind it
         try:
             result = launcher.run("safety_status", timeout=1.0)
         except Exception as exc:
