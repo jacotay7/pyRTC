@@ -72,6 +72,20 @@ def test_ximea_wfs_init_and_controls(monkeypatch):
     assert cam.cam.params["offset_x"] == 1
     assert cam.cam.params["offset_y"] == 2
     assert cam.cam.params["gain"] == 3
+    assert cam.cam.params["recent_frame"] == 1
+
+    # Once acquiring, the ROI can move but not change size.
+    cam.cam.params.clear()
+    cam.set_roi([8, 8, 5, 6])
+    assert cam.cam.params == {"offset_x": 5, "offset_y": 6}
+    for change in (
+        lambda: cam.set_roi([4, 8, 0, 0]),
+        lambda: cam.set_binning(1),
+        lambda: cam.set_bit_depth(8),
+    ):
+        with pytest.raises(RuntimeError, match="while the camera is acquiring"):
+            change()
+    assert cam.cam.params == {"offset_x": 5, "offset_y": 6}
     cam.__del__()
     assert cam.cam.stopped is True
     assert cam.cam.closed is True
@@ -107,6 +121,7 @@ def test_spinnaker_science_camera_init_and_controls(monkeypatch):
                 Gamma=_Node(),
                 PixelFormat=_Node(),
             )
+            self.tl_stream_nodes = types.SimpleNamespace(StreamBufferHandlingMode=_Node())
             self.started = False
             self.ended = False
             self.deinited = False
@@ -174,6 +189,19 @@ def test_spinnaker_science_camera_init_and_controls(monkeypatch):
     assert cam.camera.camera_nodes.OffsetX.value == 1
     assert cam.camera.camera_nodes.OffsetY.value == 2
     assert cam.camera.camera_nodes.Gain.value == 3
+    assert cam.camera.tl_stream_nodes.StreamBufferHandlingMode.value == "NewestOnly"
+
+    cam.camera.camera_nodes.Width.value = None
+    cam.set_roi([8, 8, 5, 6])
+    assert cam.camera.camera_nodes.OffsetX.value == 5
+    assert cam.camera.camera_nodes.Width.value is None  # locked while acquiring
+    for change in (
+        lambda: cam.set_roi([4, 8, 0, 0]),
+        lambda: cam.set_binning(1),
+        lambda: cam.set_bit_depth(8),
+    ):
+        with pytest.raises(RuntimeError, match="while the camera is acquiring"):
+            change()
     cam.__del__()
     assert cam.camera.ended is True
     assert cam.camera.deinited is True

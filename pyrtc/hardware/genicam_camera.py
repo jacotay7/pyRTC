@@ -39,7 +39,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from pyrtc.hardware import release_device
+from pyrtc.hardware import check_live_setting, release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
@@ -86,6 +86,8 @@ def _producer_files(cti_file) -> list[str]:
 class _GenICamDevice:
     """Connection, node access and frame grabbing shared by the adapters."""
 
+    _acquiring = False
+
     def _open_genicam(self, conf: Mapping[str, Any]) -> None:
         harvesters = require_optional("harvesters.core", "genicam", "The GenICam camera adapter")
         self._harvester = harvesters.Harvester()
@@ -115,12 +117,26 @@ class _GenICamDevice:
             self.set_gain(conf["gain"])
         for name, value in dict(conf.get("node_settings") or {}).items():
             self._set_node(name, value)
+        self._deliver_newest_frame()
         self._acquirer.start()
+        self._acquiring = True
         self.logger.info(
             "Opened GenICam camera %s (%s)",
             key,
             self._node_value("DeviceModelName", "unknown model"),
         )
+
+    def _deliver_newest_frame(self) -> None:
+        """Ask the producer for the newest frame instead of the oldest one queued.
+
+        ``StreamBufferHandlingMode`` is a node of the data stream, not of the
+        camera, and not every producer has it.
+        """
+        try:
+            for stream in self._acquirer.data_streams:
+                stream.node_map.StreamBufferHandlingMode.value = "NewestOnly"
+        except Exception as exc:
+            self.logger.warning("Frames may lag after a stall; no NewestOnly buffering: %s", exc)
 
     def _node(self, name: str):
         node = getattr(self._node_map, name, None)
@@ -157,22 +173,26 @@ class _GenICamDevice:
         self._set_node("Gain", float(gain))
 
     def set_binning(self, binning):
+        check_live_setting(self, "the binning")
         super().set_binning(binning)
         self._set_node("BinningHorizontal", int(binning))
         self._set_node("BinningVertical", int(binning))
 
     def set_bit_depth(self, bit_depth):
+        check_live_setting(self, "the bit depth")
         super().set_bit_depth(bit_depth)
         self._set_node("PixelFormat", f"Mono{int(bit_depth)}")
 
     def set_roi(self, roi):
+        check_live_setting(self, "the ROI size", roi)
         super().set_roi(roi)
         width, height, left, top = (int(value) for value in roi)
-        # Shrink before moving the offset, so every step stays inside the sensor.
-        self._set_node("OffsetX", 0)
-        self._set_node("OffsetY", 0)
-        self._set_node("Width", width)
-        self._set_node("Height", height)
+        if not self._acquiring:
+            # Shrink before moving the offset, so every step stays inside the sensor.
+            self._set_node("OffsetX", 0)
+            self._set_node("OffsetY", 0)
+            self._set_node("Width", width)
+            self._set_node("Height", height)
         self._set_node("OffsetX", left)
         self._set_node("OffsetY", top)
 

@@ -77,6 +77,9 @@ class _Acquirer:
         self.key = key
         self.remote_device = types.SimpleNamespace(node_map=_NodeMap())
         self.started = self.destroyed = False
+        self.buffer_mode = _Node("OldestFirst")
+        stream_nodes = types.SimpleNamespace(StreamBufferHandlingMode=self.buffer_mode)
+        self.data_streams = [types.SimpleNamespace(node_map=stream_nodes)]
         self.frame = np.arange(12, dtype=np.uint16).reshape(3, 4)
 
     def start(self):
@@ -205,6 +208,34 @@ def test_failed_setup_and_failed_stop_still_release_the_camera(genicam, monkeypa
     harvester = _Harvester.instances[-1]
     assert harvester.acquirers[-1].destroyed and harvester.was_reset
     del error
+
+
+def test_newest_frame_is_requested_and_live_resizes_are_refused(genicam, monkeypatch):
+    wfs = genicam.GenICamWFS(_wfs_conf(left=8, top=4))
+    try:
+        acquirer = _Harvester.instances[-1].acquirers[-1]
+        assert acquirer.buffer_mode.value == "NewestOnly"
+        history = acquirer.remote_device.node_map.history
+        history.clear()
+        wfs.set_roi([4, 3, 10, 6])  # the camera locks Width and Height while acquiring
+        assert history == [("OffsetX", 10), ("OffsetY", 6)]
+        for change in (
+            lambda: wfs.set_roi([8, 3, 0, 0]),
+            lambda: wfs.set_binning(2),
+            lambda: wfs.set_bit_depth(8),
+        ):
+            with pytest.raises(RuntimeError, match="while the camera is acquiring"):
+                change()
+        assert len(history) == 2 and (wfs.roi_width, wfs.roi_left) == (4, 10)
+    finally:
+        wfs.close()
+
+    # A producer without the node still works.
+    monkeypatch.setattr(
+        _Acquirer, "data_streams", property(lambda self: [None], lambda *a: None), raising=False
+    )
+    wfs = genicam.GenICamWFS(_wfs_conf())
+    wfs.close()
 
 
 def test_device_index_and_unknown_nodes(genicam):
