@@ -40,18 +40,22 @@ In practice, users usually subclass `Optimizer` and implement task-specific obje
 Hard-RTC Example
 ----------------
 
-For hardware-facing or supervisory workflows, the optimizer can also run in a separate process.
+The components an optimizer tunes can run in their own processes. The optimizer
+itself stays in your session, because it needs a handle on each of them:
 
 .. code-block:: python
-  
-  from pyrtc import HardwareLauncher
 
-  config = 'path/to/config.yaml'
-  port = 3006
+  from pyrtc import RTCManager
+  from pyrtc.hardware import PIDOptimizer
 
-  optimizer = HardwareLauncher('path/to/pyrtc/hardware/myOptimizer.py', config, port)
-  optimizer.launch()
-  optimizer.run("optimize")
+  with RTCManager.from_config_file("path/to/config.yaml", mode="hard-rtc") as manager:
+      manager.start()
+      optimizer = PIDOptimizer({"num_steps": 50, "functions": []}, manager.get_component("loop"))
+      optimizer.optimize()
+
+The optimizers in ``pyrtc.hardware`` need components in ``hard-rtc`` mode: they use the
+``run``, ``get_property`` and ``set_property`` calls of the process handle, which
+in-process components do not have.
 
 Implementation Notes
 --------------------

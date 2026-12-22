@@ -7,22 +7,11 @@ Optuna-based trial/study abstraction. Optuna is optional: install the
 ``optimize`` extra (``pip install 'pyrtcao[optimize]'``).
 """
 
-import argparse
-import os
-import sys
-import time
-
 import numpy as np
 
 from pyrtc.logging_utils import get_logger
-from pyrtc.rpc import Listener
 from pyrtc.component import Component
-from pyrtc.utils import (
-    read_yaml_file,
-    require_optional,
-    set_affinity_and_priority,
-    set_from_config,
-)
+from pyrtc.utils import require_optional, set_from_config
 
 
 logger = get_logger(__name__)
@@ -242,35 +231,3 @@ class Optimizer(Component):
             raise
 
         return
-
-
-if __name__ == "__main__":
-    # Prevents camera output from messing with communication
-    original_stdout = sys.stdout
-    sys.stdout = open(os.devnull, "w")
-
-    # Create argument parser
-    parser = argparse.ArgumentParser(description="Read a config file from the command line.")
-
-    # Add command-line argument for the config file
-    parser.add_argument("-c", "--config", required=True, help="Path to the config file")
-    parser.add_argument("-p", "--port", required=True, help="Port for communication")
-
-    # Parse command-line arguments
-    args = parser.parse_args()
-
-    conf = read_yaml_file(args.config)
-
-    pid = os.getpid()
-    set_affinity_and_priority("main", conf["loop"]["affinity"])
-
-    component = Optimizer(conf=conf)
-    component.start()
-
-    # Go back to communicating with the main program through stdout
-    sys.stdout = original_stdout
-
-    listener = Listener(component, port=int(args.port))
-    while listener.running:
-        listener.listen()
-        time.sleep(1e-3)
