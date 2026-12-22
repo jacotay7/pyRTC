@@ -10,7 +10,7 @@ import yaml
 from testsupport import private_synthetic_config, publishing_chain
 from pyrtc.calibration import save_calibration
 from pyrtc.manager import HardComponentRuntime, RTCManager
-from pyrtc.rpc import _socket_read_json, _socket_send_json
+from pyrtc.rpc import _JsonReader, _socket_send_json
 from pyrtc.streams import (
     clear_shms,
     create_stream,
@@ -392,13 +392,13 @@ def test_socket_json_helpers_handle_back_to_back_messages():
         _socket_send_json(left, {"type": "get", "property": "gain"})
         _socket_send_json(left, {"status": "OK", "property": 1.25})
 
-        buffer = ""
-        first, buffer = _socket_read_json(right, buffer)
-        second, buffer = _socket_read_json(right, buffer)
+        reader = _JsonReader()
+        first = reader.read(right)
+        second = reader.read(right)
 
         assert first == {"type": "get", "property": "gain"}
         assert second == {"status": "OK", "property": 1.25}
-        assert buffer == ""
+        assert reader.buffer == b""
     finally:
         left.close()
         right.close()

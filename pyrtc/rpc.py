@@ -8,6 +8,7 @@ hardware-facing child processes.
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import sys
@@ -15,7 +16,9 @@ import threading
 import time
 from pathlib import Path
 
-from subprocess import PIPE, Popen
+from subprocess import DEVNULL, Popen
+
+import numpy as np
 
 from pyrtc.logging_utils import ensure_logging_configured, get_logger
 from pyrtc.utils import bind_socket
@@ -24,7 +27,31 @@ logger = get_logger(__name__)
 
 # Version of the launcher/listener message envelope. Bump when the message
 # format changes incompatibly; both sides reject mismatched versions.
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
+
+
+class RpcError(RuntimeError):
+    """An RPC request that failed, raised when ``raise_errors`` is set."""
+
+
+def _coerce_int(value):
+    """``int(value)``, refusing to drop a fractional part."""
+
+    if isinstance(value, (float, np.floating)) and not float(value).is_integer():
+        raise ValueError(f"{value!r} is not an integer, and the current value is one")
+    return int(value)
+
+
+def _coerce_array(current, value):
+    """``value`` as an array of ``current``'s shape and dtype."""
+
+    array = np.asarray(value)
+    if array.shape != current.shape:
+        raise ValueError(f"expected an array of shape {current.shape}, got {array.shape}")
+    converted = array.astype(current.dtype)
+    if current.dtype.kind in "iub" and not np.array_equal(converted, array):
+        raise ValueError(f"values do not fit the current dtype {current.dtype}")
+    return converted
 
 
 def _coerce_property_value(current, value):
@@ -34,12 +61,16 @@ def _coerce_property_value(current, value):
     values against the property's current value. Unlike a bare
     ``type(current)(value)``, this handles bools (``bool("False")`` is
     ``True``) and leaves the raw value alone when the current value is
-    ``None`` or no sensible coercion exists.
+    ``None`` or no sensible coercion exists. A conversion that would lose
+    information (0.5 onto an integer, a different array shape) raises
+    ``ValueError`` instead.
     """
 
     if current is None:
         return value
-    if isinstance(current, bool):
+    if isinstance(current, np.ndarray):
+        return _coerce_array(current, value)
+    if isinstance(current, (bool, np.bool_)):
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -52,10 +83,14 @@ def _coerce_property_value(current, value):
                 return False
             raise ValueError(f"cannot interpret {value!r} as a boolean")
         raise ValueError(f"cannot interpret {value!r} as a boolean")
-    if isinstance(current, int) and not isinstance(current, bool):
-        return int(value)
+    if isinstance(current, int):
+        return _coerce_int(value)
+    if isinstance(current, np.integer):
+        return type(current)(_coerce_int(value))
     if isinstance(current, float):
         return float(value)
+    if isinstance(current, np.floating):
+        return type(current)(value)
     if isinstance(current, str):
         return str(value)
     if isinstance(current, (list, tuple)):
@@ -64,27 +99,28 @@ def _coerce_property_value(current, value):
 
 
 def _json_safe(value):
-    """Return a JSON-serializable version of ``value``, or ``None`` if none.
+    """Return ``value`` with NumPy scalars and arrays (also nested ones) as JSON types.
 
-    NumPy scalars and arrays are converted via ``item()``/``tolist()``; other
-    unserializable results are dropped (the RPC reply stays a plain OK).
+    Raises ``TypeError`` for a value JSON cannot carry.
     """
 
-    try:
-        json.dumps(value)
+    if value is None or type(value) in (bool, int, float, str):
         return value
-    except (TypeError, ValueError):
-        pass
-    for converter in ("item", "tolist"):
-        method = getattr(value, converter, None)
-        if callable(method):
-            try:
-                converted = method()
-                json.dumps(converted)
-                return converted
-            except (TypeError, ValueError):
-                continue
-    return None
+    if isinstance(value, dict):
+        return {
+            key if isinstance(key, str) else str(_json_safe(key)): _json_safe(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    # NumPy scalars and arrays, and torch tensors.
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist):
+        value = tolist()
+    json.dumps(value)
+    return value
 
 
 def _public_member_error(kind: str, name) -> str | None:
@@ -108,22 +144,28 @@ def _socket_send_json(sock: socket.socket, message: dict) -> None:
     sock.sendall(payload.encode("utf-8"))
 
 
-def _socket_read_json(sock: socket.socket, buffer: str) -> tuple[dict, str]:
-    while "\n" not in buffer:
-        chunk = sock.recv(4096)
-        if not chunk:
-            raise ConnectionError("socket closed")
-        buffer += chunk.decode("utf-8")
+class _JsonReader:
+    """Reads newline-delimited JSON messages from one socket.
 
-    line, buffer = buffer.split("\n", 1)
-    while line == "":
-        if "\n" not in buffer:
-            chunk = sock.recv(4096)
+    Bytes stay buffered across a timeout, so a message that arrives in two
+    parts is not lost, and a malformed line is consumed before it raises.
+    """
+
+    def __init__(self) -> None:
+        self.buffer = b""
+
+    def read(self, sock: socket.socket):
+        while True:
+            line, separator, rest = self.buffer.partition(b"\n")
+            if separator:
+                self.buffer = rest
+                if line.strip():
+                    return json.loads(line)
+                continue
+            chunk = sock.recv(65536)
             if not chunk:
                 raise ConnectionError("socket closed")
-            buffer += chunk.decode("utf-8")
-        line, buffer = buffer.split("\n", 1)
-    return json.loads(line), buffer
+            self.buffer += chunk
 
 
 _SINGLE_THREAD_ENV = (
@@ -144,10 +186,19 @@ class HardwareLauncher:
     invoke helper methods, or request shutdown.
 
     Logging-related environment variables are propagated so parent and child
-    processes share the same operator-facing logging policy.
+    processes share the same operator-facing logging policy. The child's
+    standard output goes to the launcher's.
+
+    ``timeout`` bounds each request in seconds (``None`` waits). A request
+    that times out may still be running in the child; its late reply is
+    recognised by its id and dropped.
+
+    A failed request returns ``-1``, logs a warning and sets
+    :attr:`last_error`. Set :attr:`raise_errors` to ``True`` to get an
+    :class:`RpcError` instead, since a property may also hold ``-1``.
     """
 
-    def __init__(self, hardware_file, config_file, port, timeout=None) -> None:
+    def __init__(self, hardware_file, config_file, port, timeout=None, raise_errors=False) -> None:
         self.hardware_file = hardware_file
         self.command = [sys.executable, hardware_file, "-c", f"{config_file}", "-p", f"{port}"]
         self.running = False
@@ -160,9 +211,11 @@ class HardwareLauncher:
         self.last_launch_time = None
         self.last_contact_time = None
         self.last_error = None
-        self._read_buffer = ""
-        # Serializes write_and_read across threads so the manager's health
-        # checks can't interleave with user-driven get/set calls.
+        self.raise_errors = bool(raise_errors)
+        self._reader = _JsonReader()
+        self._request_id = 0
+        # Serializes requests across threads so the manager's health checks
+        # can't interleave with user-driven get/set calls.
         self._rpc_lock = threading.Lock()
 
         return
@@ -201,13 +254,14 @@ class HardwareLauncher:
                     child_env["PYTHONPATH"] = f"{pythonpath_root}{os.pathsep}{existing_pythonpath}"
                 else:
                     child_env["PYTHONPATH"] = pythonpath_root
-            self.process = Popen(
-                self.command, stdin=PIPE, stdout=PIPE, text=True, bufsize=1, env=child_env
-            )
+            # stdout is inherited, not piped: nobody reads a pipe, and a child
+            # that filled it (SDK banners, prints) would block for good.
+            self.process = Popen(self.command, stdin=DEVNULL, env=child_env)
             self.running = True
             self.last_launch_time = time.time()
             self.last_error = None
 
+            self._reader = _JsonReader()
             # Create a socket object
             self.process_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             logger.info("Waiting for process at %s:%s", self.host, self.port)
@@ -223,9 +277,6 @@ class HardwareLauncher:
                     logger.warning("Connection failed: %s", e)
                     logger.info("Retrying in %s seconds", rest_time)
 
-            if isinstance(self.timeout, float) or isinstance(self.timeout, int):
-                self.process_socket.settimeout(self.timeout)
-
             logger.info("Connected to child process socket")
             self.last_contact_time = time.time()
 
@@ -234,7 +285,10 @@ class HardwareLauncher:
     def shutdown(self):
         message = {"type": "shutdown", "protocol": PROTOCOL_VERSION}
         try:
-            return self.write_and_read(message)
+            return self._request(message)
+        except RpcError as exc:
+            logger.warning("RPC %s", exc)
+            return -1
         finally:
             self.close(force=False)
 
@@ -251,14 +305,15 @@ class HardwareLauncher:
         }
         return self.write_and_read(message, timeout=timeout)
 
-    def run(self, function, *args, timeout=None):
+    def run(self, function, *args, timeout=None, **kwargs):
         """Invoke a method on the remote component.
 
         Returns the method's return value when the child reports one (it must
-        be JSON-serializable), otherwise ``1`` for success and ``-1`` for any
-        failure. ``timeout`` temporarily overrides the socket timeout for this
-        call only — long-running calls such as ``compute_im`` need more than
-        the default RPC timeout.
+        be JSON-serializable), otherwise ``1`` for success; see the class
+        docstring for failures. ``timeout`` replaces the launcher's timeout for
+        this call only (it is not passed on) — long-running calls such as
+        ``compute_im`` need more than the default RPC timeout. Other keyword
+        arguments go to the method.
         """
         message = {
             "type": "run",
@@ -266,75 +321,101 @@ class HardwareLauncher:
             "args": list(args),
             "protocol": PROTOCOL_VERSION,
         }
+        if kwargs:
+            message["kwargs"] = kwargs
         return self.write_and_read(message, timeout=timeout)
 
+    @property
+    def busy(self) -> bool:
+        """Whether a request is waiting for its reply (e.g. a long ``run``)."""
+
+        return self._rpc_lock.locked()
+
     def write_and_read(self, message, *, timeout=None):
-        if not self.running:
-            return -1
+        """Send one request and return its result; failures as in the class docstring."""
 
-        with self._rpc_lock:
-            return self._locked_write_and_read(message, timeout=timeout)
-
-    def _locked_write_and_read(self, message, *, timeout=None):
-        if not self.running:
-            return -1
-
-        original_timeout = None
-        override_timeout = (
-            timeout is not None
-            and self.process_socket is not None
-            and hasattr(self.process_socket, "gettimeout")
-        )
-        if override_timeout:
-            original_timeout = self.process_socket.gettimeout()
-            self.process_socket.settimeout(float(timeout))
         try:
-            try:
-                self.write(message)
-                reply = self.read()
-            except Exception as exc:
-                self.last_error = str(exc)
-                return -1
-        finally:
-            if override_timeout and self.process_socket is not None:
-                self.process_socket.settimeout(original_timeout)
-
-        # If there are issues with the reply format
-        if not isinstance(reply, dict) or "status" not in reply.keys():
-            self.last_error = "invalid launcher reply"
+            return self._request(message, timeout=timeout)
+        except RpcError as exc:
+            if self.raise_errors:
+                raise
+            logger.warning("RPC %s", exc)
             return -1
-        # If there was an issue on the process end
+
+    def _request(self, message, *, timeout=None):
+        """Send one request and return its result, or raise :class:`RpcError`."""
+
+        name = message.get("function", message.get("property", ""))
+        label = f"{message.get('type')} {name}".strip()
+        timeout = self.timeout if timeout is None else timeout
+        limit = math.inf if timeout is None else float(timeout)
+        # A long call holds the lock until its reply; do not wait for all of it.
+        if not self._rpc_lock.acquire(timeout=-1 if limit == math.inf else max(limit, 1.0)):
+            raise RpcError(f"{label} failed: another request is still in progress")
+        try:
+            reply = self._exchange(message, limit)
+        except Exception as exc:
+            self.last_error = str(exc) or type(exc).__name__
+            raise RpcError(f"{label} failed: {self.last_error}") from exc
+        finally:
+            self._rpc_lock.release()
+
+        if not isinstance(reply, dict) or reply.get("status") not in ("OK", "BAD"):
+            self.last_error = "invalid launcher reply"
+            raise RpcError(f"{label} failed: {self.last_error}")
         if reply["status"] == "BAD":
             self.last_error = str(reply.get("error", "child process returned BAD status"))
-            return -1
-        # If our request went through
-        if reply["status"] == "OK":
-            self.last_contact_time = time.time()
-            self.last_error = None
-            # If the reply came with a property to return
-            if "property" in reply.keys():
-                return reply["property"]
-            # Otherwise just return OK
-            else:
-                return 1
-        # default is a fail
-        return -1
+            raise RpcError(f"{label} failed: {self.last_error}")
+        self.last_contact_time = time.time()
+        self.last_error = None
+        return reply.get("property", 1)
+
+    def _exchange(self, message, limit: float):
+        """Write ``message`` and return the reply that carries its id."""
+
+        if not self.running:
+            raise ConnectionError("not connected to a child process")
+        self._request_id += 1
+        request_id = self._request_id
+        deadline = time.monotonic() + limit
+        self._set_deadline(deadline)
+        self.write(_json_safe({**message, "id": request_id}))
+        while True:
+            self._set_deadline(deadline)
+            reply = self.read()
+            # A reply to an earlier request that timed out is stale. A reply
+            # without an id answers a request the child could not read.
+            if not isinstance(reply, dict) or reply.get("id", request_id) == request_id:
+                return reply
+
+    def _set_deadline(self, deadline: float) -> None:
+        """Let the socket block until ``deadline`` (only called under the lock)."""
+
+        if self.process_socket is None:
+            return
+        if deadline == math.inf:
+            self.process_socket.settimeout(None)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out")
+        self.process_socket.settimeout(remaining)
 
     def write(self, message):
         _socket_send_json(self.process_socket, message)
         return
 
     def read(self):
-        try:
-            reply, self._read_buffer = _socket_read_json(self.process_socket, self._read_buffer)
-            return reply
-        except socket.timeout:
-            self.last_error = "socket timeout"
-            return -1
+        return self._reader.read(self.process_socket)
 
     def close(self, *, force: bool = False) -> None:
         self.running = False
         if self.process_socket is not None:
+            try:
+                # Wakes a request blocked on the socket in another thread.
+                self.process_socket.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             try:
                 self.process_socket.close()
             except Exception:
@@ -367,27 +448,27 @@ class HardwareLauncher:
                 "error": f"child process exited with code {exit_code}",
             }
 
-        original_timeout = None
-        if (
-            self.process_socket is not None
-            and timeout is not None
-            and hasattr(self.process_socket, "gettimeout")
-        ):
-            original_timeout = self.process_socket.gettimeout()
-            self.process_socket.settimeout(timeout)
+        if self.busy:
+            # The child answers one request at a time; a long call such as
+            # compute_im is not a fault, and waiting would block the manager.
+            return {
+                "state": "running",
+                "pid": self.pid,
+                "last_contact_time": self.last_contact_time,
+                "error": None,
+            }
 
         try:
-            running = self.get_property("running")
-        finally:
-            if self.process_socket is not None and original_timeout is not None:
-                self.process_socket.settimeout(original_timeout)
-
-        if running == -1:
+            running = self._request(
+                {"type": "get", "property": "running", "protocol": PROTOCOL_VERSION},
+                timeout=timeout,
+            )
+        except RpcError as exc:
             return {
                 "state": "degraded",
                 "pid": self.pid,
                 "last_contact_time": self.last_contact_time,
-                "error": self.last_error or "health check RPC failed",
+                "error": str(exc),
             }
 
         if not bool(running):
@@ -426,7 +507,6 @@ class Listener:
     def __init__(self, hardware, port) -> None:
         self.hardware = hardware
         self.running = True
-        self.key_character = "$"
         self.host = "127.0.0.1"  # localhost
         self.port = port
 
@@ -438,7 +518,7 @@ class Listener:
 
         self.OKMessage = {"status": "OK", "protocol": PROTOCOL_VERSION}
         self.BadMessage = {"status": "BAD", "protocol": PROTOCOL_VERSION}
-        self._read_buffer = ""
+        self._reader = _JsonReader()
 
         return
 
@@ -452,9 +532,15 @@ class Listener:
 
         Separated from socket I/O so the dispatch logic is directly
         testable. Never raises: failures produce a BAD reply carrying an
-        ``error`` string.
+        ``error`` string. The reply repeats the request's ``id``.
         """
 
+        reply = self._dispatch(request)
+        if isinstance(request, dict) and "id" in request:
+            reply["id"] = request["id"]
+        return reply
+
+    def _dispatch(self, request) -> dict:
         if not isinstance(request, dict) or "type" not in request:
             logger.error("Listener request missing type field: %s", request)
             return self._bad("request missing 'type' field")
@@ -491,7 +577,7 @@ class Listener:
             try:
                 value = getattr(self.hardware, property_name)
                 message = dict(self.OKMessage)
-                message["property"] = value
+                message["property"] = _json_safe(value)
                 return message
             except Exception as exc:
                 logger.exception("Listener get request failed for %s", property_name)
@@ -526,16 +612,18 @@ class Listener:
                 args = request.get("args", [])
                 if not isinstance(args, list):
                     return self._bad("'args' must be a list")
+                kwargs = request.get("kwargs", {})
+                if not isinstance(kwargs, dict):
+                    return self._bad("'kwargs' must be a mapping")
                 function = getattr(self.hardware, function_name)
                 if not callable(function):
                     return self._bad(f"run '{function_name}' failed: attribute is not callable")
-                result = function(*args)
+                result = function(*args, **kwargs)
                 message = dict(self.OKMessage)
                 if result is not None:
-                    serializable = _json_safe(result)
-                    if serializable is not None:
-                        message["property"] = serializable
-                    else:
+                    try:
+                        message["property"] = _json_safe(result)
+                    except (TypeError, ValueError):
                         logger.debug(
                             "Dropping non-JSON-serializable result of %s: %r",
                             function_name,
@@ -572,5 +660,4 @@ class Listener:
         return
 
     def read(self):
-        reply, self._read_buffer = _socket_read_json(self.RTCsocket, self._read_buffer)
-        return reply
+        return self._reader.read(self.RTCsocket)
