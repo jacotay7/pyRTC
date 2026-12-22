@@ -200,6 +200,18 @@ def test_one_sided_command_limit(monkeypatch):
         wfc.close()
 
 
+@pytest.mark.parametrize("shape", [(4, 3), (5, 4)])
+def test_m2c_file_must_match_the_corrector(monkeypatch, tmp_path, shape):
+    """It used to fail on the first frame instead of at start-up."""
+    path = tmp_path / "m2c.npy"
+    np.save(path, np.zeros(shape))
+    with pytest.raises(ValueError, match=r"needs \(num_actuators, num_modes\) = \(4, 4\)"):
+        _limited_wfc(monkeypatch, m2c_file=str(path))
+    np.save(path, np.eye(4))
+    wfc = _limited_wfc(monkeypatch, m2c_file=str(path))
+    wfc.close()
+
+
 def test_per_actuator_command_limits(monkeypatch, tmp_path):
     upper = tmp_path / "upper.npy"
     np.save(upper, np.array([1.0, 2.0, 3.0, 4.0]))

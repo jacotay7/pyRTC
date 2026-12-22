@@ -1075,6 +1075,79 @@ def test_absolute_limits_default_is_unlimited_and_free():
     assert loop._correction_limits is None
 
 
+@pytest.mark.parametrize(
+    "worker",
+    [
+        "standard_integrator",
+        "leaky_integrator",
+        "standard_integrator_pol",
+        "pid_integrator",
+        "predictive_integrator",
+    ],
+)
+def test_integrators_run_with_a_single_mode(worker):
+    signal, wfc = private_stream("signal", (4,), "f4"), private_stream("wfc", (1,), "f4")
+    signal.write(np.zeros(4, dtype=np.float32))
+    wfc.write(np.zeros(1, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.3,
+            "p_gain": 0.3,
+        }
+    )
+    im = np.array([[1.0], [2.0], [0.0], [-1.0]], dtype=np.float32)
+    try:
+        loop.im = im
+        loop.compute_cm()
+        for _ in range(60):
+            signal.write(im @ (0.5 + wfc.read()))
+            getattr(loop, worker)()
+        assert np.allclose(wfc.read(), [-0.5], atol=1e-3)
+    finally:
+        loop.close()
+
+
+def test_compute_cm_rejects_bad_settings_without_changing_the_loop():
+    signal, wfc = private_stream("signal", (8,), "f4"), private_stream("wfc", (4,), "f4")
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+        }
+    )
+    try:
+        loop.im = _true_im(8, 4)
+        loop.compute_cm(num_dropped_modes=1)
+        cm = loop.cm.copy()
+        for bad, match in (
+            ({"num_dropped_modes": -2}, "num_dropped_modes"),
+            ({"num_dropped_modes": 4}, "num_dropped_modes"),
+            ({"method": "tikhonov", "tikhonov_reg": -1.0}, "tikhonov_reg"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                loop.compute_cm(**bad)
+            assert (loop.num_dropped_modes, loop.num_active_modes) == (1, 3)
+            assert loop.cm_method == "svd" and loop.tikhonov_reg == 0.0
+            assert np.array_equal(loop.cm, cm)
+    finally:
+        loop.close()
+
+
+def test_conditioning_suggestion_leaves_out_dropped_modes():
+    loop = bare_component(loop_mod.Loop)
+    im = np.random.default_rng(0).normal(size=(20, 8)) * np.array([1, 1, 1, 1, 1, 1, 1e-4, 1e-5])
+    loop.im = im
+    loop.num_active_modes = 6
+    expected = np.linalg.svd(im[:, :6], compute_uv=False)
+    assert np.allclose(loop.get_singular_values(), expected)
+    suggestion = loop.suggest_conditioning_number()
+    assert suggestion is None or suggestion < 100
+
+
 def test_absolute_limits_accept_scalars_arrays_and_reject_bad_input():
     loop = _streamed_loop()
     loop.absolute_limits = [-1, 1]

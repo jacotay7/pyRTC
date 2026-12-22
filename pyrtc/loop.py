@@ -1354,9 +1354,12 @@ class Loop(Component):
         return best_fit["conditioning"], best_fit
 
     def get_singular_values(self) -> np.ndarray:
-        if self.im.size == 0:
+        """Return the singular values that ``compute_cm`` inverts (dropped modes left out)."""
+
+        active_im = self.im[:, : self.num_active_modes]
+        if active_im.size == 0:
             return np.array([], dtype=np.float64)
-        return np.linalg.svd(self.im, compute_uv=False)
+        return np.linalg.svd(active_im, compute_uv=False)
 
     def suggest_conditioning_number(self):
         singular_values = self.get_singular_values()
@@ -1467,8 +1470,6 @@ class Loop(Component):
         if method == "svd":
             inverse_singular_values[retained] = 1.0 / singular_values[retained]
         else:
-            if tikhonov_reg < 0:
-                raise ValueError("tikhonov_reg must be non-negative")
             inverse_singular_values[retained] = singular_values[retained] / (
                 singular_values[retained] ** 2 + tikhonov_reg**2
             )
@@ -1509,6 +1510,13 @@ class Loop(Component):
                 requested_conditioning = float(requested_conditioning)
                 if requested_conditioning <= 1:
                     raise ValueError("conditioning must be greater than 1 when provided")
+            if not 0 <= requested_dropped_modes < self.num_modes:
+                raise ValueError(
+                    f"num_dropped_modes must be in [0, num_modes={self.num_modes}), "
+                    f"got {requested_dropped_modes}"
+                )
+            if requested_tikhonov < 0:
+                raise ValueError("tikhonov_reg must be non-negative")
 
             self.num_dropped_modes = requested_dropped_modes
             self.cm_method = method
@@ -1519,8 +1527,6 @@ class Loop(Component):
             if record is not None and record.shape[1] != self.num_active_modes:
                 # The controlled modes changed: the predictor must be refitted.
                 self.configure_predictor(self._predictor_conf)
-            if self.num_active_modes < 0:
-                raise ValueError("Invalid number of modes used in CM. Check num_dropped_modes")
             active_im = self.im[:, : self.num_active_modes]
             inverse, singular_values, retained = self._compute_inverse_from_svd(
                 active_im,
@@ -1610,7 +1616,7 @@ class Loop(Component):
                 lambda: leaky_integrator_numba(
                     signal,
                     self.g_cm,
-                    wfc.squeeze(),
+                    wfc.reshape(-1),
                     scratch,
                     np.float32(self.leaky_gain),
                     self.num_active_modes,
@@ -1831,7 +1837,7 @@ class Loop(Component):
         if slopes is None:
             return
         num_active = int(self.num_active_modes)
-        current = self.read_stream("wfc", block=False, out=self._wfc_buffer).squeeze()
+        current = self.read_stream("wfc", block=False, out=self._wfc_buffer).reshape(-1)
         residual = self.cm[:num_active] @ slopes
         sent = self._sent_commands
         applied = sent[0] if len(sent) == sent.maxlen else current[:num_active]
@@ -1877,7 +1883,7 @@ class Loop(Component):
         new_correction = leaky_integrator_numba(
             slopes,
             self.g_cm,
-            self.read_stream("wfc", block=False, out=self._wfc_buffer).squeeze(),
+            self.read_stream("wfc", block=False, out=self._wfc_buffer).reshape(-1),
             self._correction_buffer,
             np.float32(0),  # No leak
             self.num_active_modes,
@@ -1895,7 +1901,7 @@ class Loop(Component):
         new_correction = leaky_integrator_numba(
             slopes,
             self.g_cm,
-            self.read_stream("wfc", block=False, out=self._wfc_buffer).squeeze(),
+            self.read_stream("wfc", block=False, out=self._wfc_buffer).reshape(-1),
             self._correction_buffer,
             np.float32(self.leaky_gain),
             self.num_active_modes,
