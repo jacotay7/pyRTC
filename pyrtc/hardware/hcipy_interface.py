@@ -455,12 +455,14 @@ class HCIPyInterface(Component):
             self.context.get_component("psf"),
         )
 
-    def close(self, **kwargs):
-        if self._standalone_mode:
-            for component in (self.wfs_interface, self.dm_interface, self.psf_interface):
-                component.close(**kwargs)
-            return
-        super().close(**kwargs)
+    def close(self, *args, **kwargs):
+        """Close the provider; standalone, the components it built as well."""
+        if getattr(self, "_standalone_mode", False):
+            for name in ("wfs_interface", "dm_interface", "psf_interface"):
+                component = getattr(self, name, None)
+                if component is not None:
+                    component.close(*args, **kwargs)
+        super().close(*args, **kwargs)
 
 
 if __name__ == "__main__":

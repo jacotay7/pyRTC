@@ -1784,6 +1784,45 @@ def test_specula_standalone_bridge_exposes_frames_and_updates_dm(monkeypatch):
     assert dm.M2C.shape == (dm.num_actuators, dm.num_modes)
 
 
+def test_specula_wfc_2d_is_written_once_per_command_in_actuator_order(monkeypatch):
+    _install_fake_specula(monkeypatch)
+    sys.modules.pop("pyrtc.hardware.specula_interface", None)
+    module = importlib.import_module("pyrtc.hardware.specula_interface")
+    sim = module.SPECULAInterface(_specula_conf(), param=_specula_param())
+    _wfs, dm, _psf = sim.get_hardware()
+    try:
+        # Actuators of a ring-ordered DM do not follow the rows of the layout.
+        rows, cols = np.array([1, 0, 1, 0]), np.array([1, 0, 0, 1])
+        dm.display_sites = (rows, cols)
+        dm.set_m2c(np.eye(4, dtype=np.float32))
+        stream = dm._stream_object("wfc_2d")
+        count = stream.count
+        dm.write(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+        dm.send_to_hardware()
+        assert stream.count == count + 1
+        np.testing.assert_array_equal(stream.read(), [[2.0, 4.0], [3.0, 1.0]])
+    finally:
+        sim.close()
+
+
+def test_closing_a_standalone_specula_bridge_closes_its_components(monkeypatch):
+    _install_fake_specula(monkeypatch)
+    sys.modules.pop("pyrtc.hardware.specula_interface", None)
+    module = importlib.import_module("pyrtc.hardware.specula_interface")
+    conf = _specula_conf()
+    conf["wfs"]["functions"] = ["expose"]
+    sim = module.SPECULAInterface(conf, param=_specula_param())
+    wfs, dm, _psf = sim.get_hardware()
+    wfs.start()
+    sim.close(2.0)
+    try:
+        assert not any(thread.is_alive() for thread in wfs.work_threads)
+        assert wfs._closed and dm._closed
+        sim.close()  # idempotent
+    finally:
+        wfs.close()
+
+
 def test_specula_standalone_bridge_honours_use_atmosphere(monkeypatch):
     _install_fake_specula(monkeypatch)
 
@@ -1951,6 +1990,9 @@ def test_oopao_interface_accepts_prebuilt_objects(monkeypatch):
     assert sim.context.atm is atm
     assert sim.context.dm is dm
     assert sim.context.wfs is wfs
+
+    sim.close()
+    assert all(component._closed for component in sim.get_hardware())
 
 
 def test_oopao_interface_requires_param_or_objects(monkeypatch):
