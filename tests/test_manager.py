@@ -395,7 +395,8 @@ def test_failing_worker_does_not_flood_the_log(caplog, monkeypatch):
     runtime = _flaky_runtime()
     runtime.start()
     try:
-        _wait_for(lambda: runtime.component.health_status()["failing"]["expose"]["count"] >= 5)
+        failing = runtime.component._failing_workers
+        _wait_for(lambda: failing.get("expose", {"count": 0})["count"] >= 5)
     finally:
         runtime.close()
     assert sum("'expose' failed" in message for message in caplog.messages) == 1
