@@ -306,7 +306,7 @@ def test_rebuild_grid_preserves_failed_stream_cells_as_unavailable(monkeypatch):
                 raise FileNotFoundError(name)
             self.name = name
 
-    monkeypatch.setattr(viewer_core, "Stream2DWidget", _Panel)
+    monkeypatch.setattr(viewer_core, "StreamWidget", _Panel)
     monkeypatch.setattr(viewer_core, "UnavailableStreamPlaceholder", _Placeholder)
     monkeypatch.setattr(viewer_core, "StreamConnection", _Connection)
 
