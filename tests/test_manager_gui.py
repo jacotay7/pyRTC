@@ -1,7 +1,5 @@
 from pathlib import Path
 
-import pytest
-
 from testsupport import private_synthetic_config
 from pyrtc import RTCManager, clear_shms
 from pyrtc.config_schema import read_system_config
@@ -16,6 +14,62 @@ from pyrtc.scripts import manager_gui
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_CONFIG_PATH = REPO_ROOT / "examples" / "synthetic_shwfs" / "config.yaml"
+
+
+def _write_config(path, *, mode="hard-rtc"):
+    text = SYNTHETIC_CONFIG_PATH.read_text(encoding="utf-8")
+    text = text.replace("mode: soft-rtc", f"mode: {mode}")
+    text = text.replace("  gain: 0.3\n", "  gain: 0.3  # tuned on sky\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return text
+
+
+def test_save_keeps_the_selected_mode_and_backs_up_comments(tmp_path):
+    path = tmp_path / "config.yaml"
+    original = _write_config(path)
+    adapter = ManagerAdapter()
+    adapter.load_config(str(path))
+    assert adapter.selected_mode() == "hard-rtc"
+
+    adapter.set_mode("soft-rtc")
+    adapter.save_config()
+
+    assert read_system_config(path, validate=False)["manager"]["mode"] == "soft-rtc"
+    assert Path(adapter.backup_path).read_text(encoding="utf-8") == original
+
+    adapter.save_config()  # no comments left, so the backup is not overwritten
+    assert adapter.backup_path is None
+    assert (tmp_path / "config.yaml.bak").read_text(encoding="utf-8") == original
+
+
+def _check_save_as_keeps_relative_paths(tmp_path, *, validate_first):
+    _write_config(tmp_path / "a" / "config.yaml")
+    adapter = ManagerAdapter()
+    adapter.load_config(str(tmp_path / "a" / "config.yaml"))
+    if validate_first:
+        # The class_file entries are relative to the example's directory.
+        for section in adapter.config.values():
+            section.pop("class_file", None)
+        adapter.config["manager"].pop("component_files")
+        adapter._rebuild_manager()
+        adapter.validate()
+
+    target = tmp_path / "b" / "c" / "config.yaml"
+    target.parent.mkdir(parents=True)
+    adapter.save_config(str(target))
+
+    saved = read_system_config(target, validate=False)
+    assert saved["loop"]["im_file"] == "../../a/synthetic_im.npy"
+    assert adapter.manager.config_path == str(target.resolve())
+
+
+def test_save_as_keeps_relative_paths_pointing_at_the_same_files(tmp_path):
+    _check_save_as_keeps_relative_paths(tmp_path, validate_first=False)
+
+
+def test_save_as_after_validate_keeps_relative_paths(tmp_path):
+    _check_save_as_keeps_relative_paths(tmp_path, validate_first=True)
 
 
 def test_manager_gui_parser_supports_mode_theme_and_refresh():
@@ -418,52 +472,3 @@ def test_coerce_runtime_value_parses_infinite_float_lists():
 
     assert value[0] == float("-inf")
     assert value[1] == float("inf")
-
-
-def _write_config(path, *, mode="hard-rtc"):
-    text = SYNTHETIC_CONFIG_PATH.read_text(encoding="utf-8")
-    text = text.replace("mode: soft-rtc", f"mode: {mode}")
-    text = text.replace("  gain: 0.3\n", "  gain: 0.3  # tuned on sky\n")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return text
-
-
-def test_save_keeps_the_selected_mode_and_backs_up_comments(tmp_path):
-    path = tmp_path / "config.yaml"
-    original = _write_config(path)
-    adapter = ManagerAdapter()
-    adapter.load_config(str(path))
-    assert adapter.selected_mode() == "hard-rtc"
-
-    adapter.set_mode("soft-rtc")
-    adapter.save_config()
-
-    assert read_system_config(path, validate=False)["manager"]["mode"] == "soft-rtc"
-    assert Path(adapter.backup_path).read_text(encoding="utf-8") == original
-
-    adapter.save_config()  # no comments left, so the backup is not overwritten
-    assert adapter.backup_path is None
-    assert (tmp_path / "config.yaml.bak").read_text(encoding="utf-8") == original
-
-
-@pytest.mark.parametrize("validate_first", [False, True])
-def test_save_as_keeps_relative_paths_pointing_at_the_same_files(tmp_path, validate_first):
-    _write_config(tmp_path / "a" / "config.yaml")
-    adapter = ManagerAdapter()
-    adapter.load_config(str(tmp_path / "a" / "config.yaml"))
-    if validate_first:
-        # The class_file entries are relative to the example's directory.
-        for section in adapter.config.values():
-            section.pop("class_file", None)
-        adapter.config["manager"].pop("component_files")
-        adapter._rebuild_manager()
-        adapter.validate()
-
-    target = tmp_path / "b" / "c" / "config.yaml"
-    target.parent.mkdir(parents=True)
-    adapter.save_config(str(target))
-
-    saved = read_system_config(target, validate=False)
-    assert saved["loop"]["im_file"] == "../../a/synthetic_im.npy"
-    assert adapter.manager.config_path == str(target.resolve())
