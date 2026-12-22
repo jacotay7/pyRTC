@@ -39,7 +39,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from pyrtc.hardware import release_device
+from pyrtc.hardware import check_live_setting, release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
@@ -63,6 +63,8 @@ _MM_KEYS = (
 
 class _MicroManagerDevice:
     """Core setup, property access and frame streaming shared by the adapters."""
+
+    _acquiring = False
 
     def _open_micromanager(self, conf: Mapping[str, Any]) -> None:
         pymmcore_plus = require_optional(
@@ -92,6 +94,7 @@ class _MicroManagerDevice:
             for name, value in dict(properties).items():
                 self.set_property(device, name, value)
         self._core.startContinuousSequenceAcquisition(0)
+        self._acquiring = True
         self.logger.info("Opened Micro-Manager camera %s", self.camera_label)
 
     def _ready(self) -> bool:
@@ -109,11 +112,13 @@ class _MicroManagerDevice:
             self._core.setExposure(float(exposure))
 
     def set_binning(self, binning):
+        check_live_setting(self, "the binning")
         super().set_binning(binning)
         if self._ready():
             self._core.setProperty(self.camera_label, "Binning", str(int(binning)))
 
     def set_roi(self, roi):
+        check_live_setting(self, "the ROI size", roi)
         super().set_roi(roi)
         if self._ready():
             width, height, left, top = (int(value) for value in roi)

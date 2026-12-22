@@ -8,7 +8,7 @@ publishes frames into the normal pyrtc science-camera pipeline.
 
 import numpy as np
 
-from pyrtc.hardware import release_device
+from pyrtc.hardware import check_live_setting, release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
@@ -38,6 +38,8 @@ class SpinnakerScienceCamera(ScienceCamera):
         "gain",
         "gamma",
     )
+
+    _acquiring = False
 
     def __init__(self, conf):
         try:
@@ -69,7 +71,9 @@ class SpinnakerScienceCamera(ScienceCamera):
             if "gamma" in conf:
                 self.set_gamma(conf["gamma"])
 
+            self._deliver_newest_frame()
             self.camera.begin_acquisition()
+            self._acquiring = True
             self.logger.info("Initialized Spinnaker science camera index=%s", self.index)
         except Exception:
             logger.exception("Failed to initialize Spinnaker science camera")
@@ -78,13 +82,23 @@ class SpinnakerScienceCamera(ScienceCamera):
 
         return
 
+    def _deliver_newest_frame(self):
+        """Ask the driver for the newest frame instead of the oldest one queued."""
+        try:
+            mode = self.camera.tl_stream_nodes.StreamBufferHandlingMode
+            mode.set_node_value_from_str("NewestOnly", verify=True)
+        except Exception as exc:
+            self.logger.warning("Frames may lag after a stall; no NewestOnly buffering: %s", exc)
+
     def set_roi(self, roi):
         try:
+            check_live_setting(self, "the ROI size", roi)
             super().set_roi(roi)
-            self.camera.camera_nodes.OffsetX.set_node_value(0)
-            self.camera.camera_nodes.OffsetY.set_node_value(0)
-            self.camera.camera_nodes.Height.set_node_value(self.roi_height)
-            self.camera.camera_nodes.Width.set_node_value(self.roi_width)
+            if not self._acquiring:
+                self.camera.camera_nodes.OffsetX.set_node_value(0)
+                self.camera.camera_nodes.OffsetY.set_node_value(0)
+                self.camera.camera_nodes.Height.set_node_value(self.roi_height)
+                self.camera.camera_nodes.Width.set_node_value(self.roi_width)
             self.camera.camera_nodes.OffsetX.set_node_value(self.roi_left)
             self.camera.camera_nodes.OffsetY.set_node_value(self.roi_top)
             self.logger.info("Applied Spinnaker ROI %s", roi)
@@ -105,6 +119,7 @@ class SpinnakerScienceCamera(ScienceCamera):
 
     def set_binning(self, binning):
         try:
+            check_live_setting(self, "the binning")
             super().set_binning(binning)
             self.logger.info("Applied Spinnaker binning=%s", self.binning)
         except Exception:
@@ -135,6 +150,7 @@ class SpinnakerScienceCamera(ScienceCamera):
 
     def set_bit_depth(self, bit_depth):
         try:
+            check_live_setting(self, "the bit depth")
             super().set_bit_depth(bit_depth)
             if self.bit_depth == 8:
                 self.camera.camera_nodes.PixelFormat.set_node_value_from_str("Mono8", verify=True)

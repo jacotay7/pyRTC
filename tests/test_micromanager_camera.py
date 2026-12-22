@@ -132,6 +132,13 @@ def test_wfs_loads_config_applies_settings_and_streams_the_newest_frame(mm):
 
         wfs.set_exposure(1.0)
         assert core.calls[-1] == ("exposure", 1.0)
+
+        wfs.set_roi([4, 3, 12, 22])
+        assert core.calls[-1] == ("roi", 12, 22, 4, 3)
+        for change in (lambda: wfs.set_roi([8, 3, 0, 0]), lambda: wfs.set_binning(1)):
+            with pytest.raises(RuntimeError, match="while the camera is acquiring"):
+                change()
+        assert core.calls[-1] == ("roi", 12, 22, 4, 3)
     finally:
         wfs.close()
     assert not core.running and core.calls[-1] == ("reset",)

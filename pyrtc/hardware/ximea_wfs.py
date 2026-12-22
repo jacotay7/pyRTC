@@ -8,7 +8,7 @@ interact with the device through the standard ``WavefrontSensor`` interface.
 
 import time
 
-from pyrtc.hardware import release_device
+from pyrtc.hardware import check_live_setting, release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.wavefront_sensor import WavefrontSensor
@@ -37,6 +37,8 @@ class XIMEAWFS(WavefrontSensor):
         "gain",
     )
 
+    _acquiring = False
+
     def __init__(self, conf):
         try:
             super().__init__(conf)
@@ -57,7 +59,10 @@ class XIMEAWFS(WavefrontSensor):
                 self.set_gain(conf["gain"])
 
             self.img = xiapi.Image()
+            # Return the newest frame, not the oldest one queued.
+            self.cam.set_param("recent_frame", 1)
             self.cam.start_acquisition()
+            self._acquiring = True
             self.logger.info("Initialized XIMEA wavefront sensor serial=%s", conf["serial"])
         except Exception:
             logger.exception("Failed to initialize XIMEA wavefront sensor")
@@ -68,9 +73,11 @@ class XIMEAWFS(WavefrontSensor):
 
     def set_roi(self, roi):
         try:
+            check_live_setting(self, "the ROI size", roi)
             super().set_roi(roi)
-            self.cam.set_param("width", self.roi_width)
-            self.cam.set_param("height", self.roi_height)
+            if not self._acquiring:
+                self.cam.set_param("width", self.roi_width)
+                self.cam.set_param("height", self.roi_height)
             self.cam.set_param("offset_x", self.roi_left)
             self.cam.set_param("offset_y", self.roi_top)
             self.logger.info("Applied XIMEA ROI %s", roi)
@@ -91,6 +98,7 @@ class XIMEAWFS(WavefrontSensor):
 
     def set_binning(self, binning):
         try:
+            check_live_setting(self, "the binning")
             super().set_binning(binning)
             if self.binning == 2:
                 self.cam.set_param("downsampling", "XI_DWN_2x2")
@@ -112,6 +120,7 @@ class XIMEAWFS(WavefrontSensor):
 
     def set_bit_depth(self, bit_depth):
         try:
+            check_live_setting(self, "the bit depth")
             super().set_bit_depth(bit_depth)
             if self.bit_depth > 8:
                 self.cam.set_param("imgdataformat", "XI_MONO16")
