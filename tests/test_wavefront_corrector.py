@@ -213,6 +213,73 @@ def test_per_actuator_command_limits(monkeypatch, tmp_path):
         wfc.close()
 
 
+def _floating_wfc(monkeypatch, layout, **conf):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(wfc_mod, "create_stream", private_stream)
+    count = int(np.count_nonzero(layout))
+    wfc = wfc_mod.WavefrontCorrector(
+        {"name": "wfc", "num_actuators": count, "num_modes": count, "functions": [], **conf}
+    )
+    wfc.set_layout(np.asarray(layout, dtype=bool))
+    return wfc
+
+
+@pytest.mark.parametrize(
+    ("radius", "dead"),
+    [(0, [4]), (1e-3, [4]), (1, list(range(9)))],
+    ids=["zero-radius", "tiny-radius", "all-dead"],
+)
+def test_dead_actuator_without_neighbours_is_held_at_the_flat(monkeypatch, radius, dead):
+    """These cases used to divide by zero and send NaN to the device."""
+    wfc = _floating_wfc(monkeypatch, np.ones((3, 3)))
+    wfc.floating_influence_radius = radius
+    try:
+        wfc.set_flat(np.full(9, 0.25))
+        wfc.deactivate_actuators(dead)
+        shape = _apply(wfc, np.ones(9))
+        expected = np.full(9, 1.25)
+        expected[dead] = 0.25
+        assert np.allclose(shape, expected)
+    finally:
+        wfc.close()
+
+
+def test_reactivated_actuators_follow_their_commands_again(monkeypatch):
+    wfc = _floating_wfc(monkeypatch, np.ones((3, 3)))
+    try:
+        command = np.arange(9, dtype=np.float32) ** 2
+        wfc.deactivate_actuators([4, 5])
+        assert not np.allclose(_apply(wfc, command), command)
+        wfc.reactivate_actuators([5])
+        assert _apply(wfc, command)[5] == 25.0
+        wfc.reactivate_actuators([4])  # the last dead one
+        assert np.array_equal(_apply(wfc, command), command)
+    finally:
+        wfc.close()
+
+
+def test_dead_actuators_never_follow_each_other(monkeypatch):
+    """Deactivating one at a time gives the same result as all at once."""
+    layout = np.ones((3, 4))  # not square: used to raise
+    together = _floating_wfc(monkeypatch, layout)
+    stepwise = _floating_wfc(monkeypatch, layout)
+    try:
+        together.deactivate_actuators([4, 5])
+        stepwise.deactivate_actuators([4])
+        stepwise.deactivate_actuators([5])
+        assert np.array_equal(stepwise.float_matrix, together.float_matrix)
+        assert np.all(stepwise.float_matrix[np.ix_([4, 5], [4, 5])] == 0)
+        assert np.allclose(stepwise.float_matrix.sum(axis=1), 1.0)  # a flat push stays flat
+        # Actuator 4 is at (1, 0): its live neighbours at (0, 0) and (2, 0) weigh the same.
+        assert stepwise.float_matrix[4, 0] == stepwise.float_matrix[4, 8] > 0
+        with pytest.raises(ValueError, match="actuator indices"):
+            stepwise.deactivate_actuators([12])
+    finally:
+        together.close()
+        stepwise.close()
+
+
 def test_command_limits_apply_to_the_flat_and_combine_with_cap(monkeypatch):
     wfc = _limited_wfc(monkeypatch, command_min=0.0, command_max=10.0, command_cap=2.0)
     try:
