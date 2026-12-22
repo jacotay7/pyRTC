@@ -267,7 +267,9 @@ class Loop(Component):
     d_gain : float, optional
         Derivative gain for PID integrator. Default is 0.0.
     control_limits : list, optional
-        Control limits for PID integrator. Default is [-inf, inf].
+        ``[lower, upper]`` limits on each mode's PID output. While a mode's
+        output is at a limit, its integral does not grow further. Default is
+        [-inf, inf].
     integral_limits : list, optional
         Integral limits for PID integrator. Default is [-inf, inf].
     absolute_limits : list, optional
@@ -1831,17 +1833,16 @@ class Loop(Component):
             + (1 - self.derivative_filter) * self.previous_derivative
         )
 
-        # Update integral (anti-windup: conditional integration)
-        # not_output_limiting = self.control_limits[0] is None or self.control_limits[1] is None
-        is_clipped = np.any(self.control_output == self.control_limits[0]) or np.any(
-            self.control_output == self.control_limits[1]
+        # Update integral (anti-windup: conditional integration). A mode stops
+        # integrating only while its last output was at a limit and its error
+        # would push it further, so it recovers when the error reverses.
+        push = self.i_gain * wf_error
+        saturated = ((self.control_output >= self.control_limits[1]) & (push > 0)) | (
+            (self.control_output <= self.control_limits[0]) & (push < 0)
         )
-        # Check to make sure we aren't actively clipping the correction
-        if not is_clipped:
-            # Add to integral
-            self.integral += wf_error
-            # Clip integral term
-            self.integral = np.clip(self.integral, *self.integral_limits)
+        self.integral = np.clip(
+            np.where(saturated, self.integral, self.integral + wf_error), *self.integral_limits
+        )
 
         # Calculate PID output
         control_output = (
