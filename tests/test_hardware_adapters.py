@@ -398,6 +398,14 @@ def test_alpao_module_imports_without_sdk_and_honours_layout_and_sdk_path(monkey
     )
     try:
         assert np.array_equal(dm.layout, layout)
+        # Without command_cap the SDK's full stroke, [-1, 1], is the limit.
+        dm.set_m2c(np.eye(12, 4, dtype=np.float32))
+        dm.write(np.array([3.0, -3.0, 0.5, 0.0], dtype=np.float32))
+        dm.send_to_hardware()
+        assert np.allclose(dm.current_shape[:4], [1.0, -1.0, 0.5, 0.0])
+        dm.write(np.array([np.nan, 0.0, 0.0, 0.0], dtype=np.float32))
+        dm.send_to_hardware()
+        assert np.allclose(dm.current_shape[:4], [1.0, -1.0, 0.5, 0.0])
     finally:
         dm.__del__()
         for name in ("Lib64.asdk", "Lib64"):

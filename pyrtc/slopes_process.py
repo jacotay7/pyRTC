@@ -31,6 +31,7 @@ from pyrtc.utils import (
     compute_fwhm_dark_subtracted_image,
     generate_circular_aperture_mask,
     set_from_config,
+    shwfs_geometry,
 )
 
 logger = get_logger(__name__)
@@ -206,50 +207,6 @@ class _PywfsCudaGraph:
             self._graph.replay()
         current.wait_stream(self._stream)
         return self._out
-
-
-"""
-Optimized for best performance with numpy only
-All memory is preallocated.
-"""
-
-
-def compute_slopes_pywfs_optim_numpy(
-    image: np.ndarray,
-    p1_mask: np.ndarray,
-    p2_mask: np.ndarray,
-    p3_mask: np.ndarray,
-    p4_mask: np.ndarray,
-    p1: np.ndarray,
-    p2: np.ndarray,
-    p3: np.ndarray,
-    p4: np.ndarray,
-    tmp1: np.ndarray,
-    tmp2: np.ndarray,
-    num_pixels_in_pupils: int,
-    slopes: np.ndarray,
-    ref_slopes: np.ndarray,
-):
-    # Mask Pupils out of image and convert to floats
-    p1 = image[p1_mask].astype(np.float32)
-    p2 = image[p2_mask].astype(np.float32)
-    p3 = image[p3_mask].astype(np.float32)
-    p4 = image[p4_mask].astype(np.float32)
-    # Sum Pupils, Saving partial sums to avoid recomputing later
-    tmp1 = np.add(p1, p2)
-    tmp2 = np.add(p3, p4)
-    # Compute X slopes
-    slopes[:num_pixels_in_pupils] = np.subtract(tmp1, tmp2)
-    # Compute Y slopes
-    slopes[num_pixels_in_pupils:] = np.subtract(np.add(p1, p3), np.add(p2, p4))
-    # Normalize slopes only when there is measurable pupil flux.
-    mean_value = np.mean(np.add(tmp1, tmp2))
-    if np.abs(mean_value) <= PYWFS_NORMALIZATION_EPS:
-        slopes.fill(0.0)
-        return slopes
-    slopes = np.divide(slopes, mean_value)
-    # Subtract reference slopes
-    return slopes - ref_slopes
 
 
 """
@@ -490,55 +447,6 @@ def compute_slopes_shwfs_optim_numba(
     return slopes
 
 
-"""
-Optimized for best performance with numpy only.
-Does not allow for non-integer spacing.
-"""
-
-
-def compute_slopes_shwfs_optim_numpy(
-    image: np.ndarray,
-    slopes: np.ndarray,
-    unaberrated_slopes: np.ndarray,
-    threshold: float,
-    spacing: int,
-    xvals: np.array,
-):
-
-    # Only works for integer spacings
-    spacing = int(spacing)
-
-    # Convert the image to floats and threshold in one operation
-    image = np.where(image > threshold, image.astype(np.float32), 0.0)
-
-    # Reshape the image into blocks of size spacing X spacing
-    reshaped_image = image.reshape(
-        image.shape[0] // spacing, spacing, image.shape[1] // spacing, spacing
-    )
-
-    # Compute the sum of pixel values in each MxM region
-    region_sums = np.sum(reshaped_image, axis=(1, 3))
-
-    # Precompute the dot products instead of tensordot (which is more general but slower)
-    weighted_sum_x = np.einsum("ijkl,jl->ik", reshaped_image, xvals)
-    weighted_sum_y = np.einsum("ijkl,jl->ik", reshaped_image, xvals.T)
-
-    # Get mask for non-zero value sums
-    mask = region_sums > 0.0
-
-    # Compute the centroids directly on the valid regions
-    valid_region_sums = region_sums[mask]
-    slopes[: slopes.shape[1]][mask] = (
-        weighted_sum_x[mask] / valid_region_sums - unaberrated_slopes[: slopes.shape[1]][mask]
-    )
-    slopes[slopes.shape[1] :][mask] = (
-        weighted_sum_y[mask] / valid_region_sums - unaberrated_slopes[slopes.shape[1] :][mask]
-    )
-
-    # Return the difference with reference slopes
-    return slopes
-
-
 SHWFS_CENTROIDERS = ("cog", "wcog", "correlation")
 FWHM_PER_SIGMA = float(2.0 * np.sqrt(2.0 * np.log(2.0)))
 
@@ -715,7 +623,9 @@ def build_shwfs_correlation_templates_numba(
                 for b in range(core):
                     templates[i, j, a, b] = 0.0
             if (
-                start_j + int_n > reference_image.shape[1]
+                start_i < 0
+                or start_j < 0
+                or start_j + int_n > reference_image.shape[1]
                 or start_i + int_n > reference_image.shape[0]
             ):
                 continue
@@ -830,7 +740,12 @@ def compute_slopes_shwfs_correlation_numba(
             start_j = int(round(spacing * j)) + offset_x
             slopes[i, j] = 0.0
             slopes[i + num_regions, j] = 0.0
-            if start_j + int_n > image.shape[1] or start_i + int_n > image.shape[0]:
+            if (
+                start_i < 0
+                or start_j < 0
+                or start_j + int_n > image.shape[1]
+                or start_i + int_n > image.shape[0]
+            ):
                 continue
             ref_flux = template_flux[i, j]
             if ref_flux <= 0:
@@ -1155,8 +1070,9 @@ class SlopesProcess(Component):
             elif self.wfs_type == "shwfs":
                 self.shwfs_contrast = set_from_config(self.conf, "contrast", 0.0)
                 self.sub_ap_spacing = self.conf["sub_ap_spacing"]
-                self.region_size = int(np.round(self.sub_ap_spacing, 0))
-                self.num_regions = min(self.image_shape) // self.region_size
+                self.region_size, self.num_regions = shwfs_geometry(
+                    self.image_shape, self.sub_ap_spacing
+                )
                 self.offset_x = self.conf["sub_ap_offset_x"]
                 self.offset_y = self.conf["sub_ap_offset_y"]
                 # xvals[m, n] is the x (column) coordinate of pixel (m, n).
@@ -1316,6 +1232,11 @@ class SlopesProcess(Component):
         """
         Set the valid sub-aperture mask. Converts to boolean if not already
 
+        On a built SHWFS component, a mask with another number of valid slopes
+        changes the length of ``signal``, so both output streams are created
+        again. Components that read them, such as the loop, must then be built
+        again. Any change of the mask needs a new interaction matrix.
+
         Parameters
         ----------
         valid_sub_aps : numpy.ndarray
@@ -1323,7 +1244,34 @@ class SlopesProcess(Component):
         """
         component_logger = getattr(self, "logger", logger)
         try:
+            valid_sub_aps = np.asarray(valid_sub_aps)
+            # Without a signal stream the component is still being built.
+            live = self.wfs_type == "shwfs" and "signal" in self._stream_outputs
+            if self.wfs_type == "shwfs":
+                expected = tuple(np.shape(self.valid_sub_aps))
+                if valid_sub_aps.shape != expected:
+                    raise ValueError(
+                        f"valid_sub_aps has shape {valid_sub_aps.shape}; this SHWFS geometry "
+                        f"needs {expected}"
+                    )
+                if not valid_sub_aps.any():
+                    raise ValueError("valid_sub_aps leaves no valid sub-aperture")
             with self._signal_lock:
+                if live and not np.array_equal(self.valid_sub_aps, valid_sub_aps.astype(bool)):
+                    size = int(np.count_nonzero(valid_sub_aps))
+                    if (size,) != tuple(self.signal_shape):
+                        component_logger.warning(
+                            "The signal length changes from %s to %s; build the components "
+                            "that read it (the loop) again and take a new interaction matrix",
+                            self.signal_shape[0],
+                            size,
+                        )
+                        self._configure_signal_streams((size,), self.signal_2d_shape, rebuild=True)
+                        self.signal_size = size
+                    else:
+                        component_logger.warning(
+                            "The valid sub-apertures changed; take a new interaction matrix"
+                        )
                 self.valid_sub_aps = valid_sub_aps.astype(bool)
                 # In the stream's dtype, so publishing it needs no conversion.
                 self.cur_signal_2d = np.zeros(
@@ -1334,6 +1282,73 @@ class SlopesProcess(Component):
             component_logger.exception("Failed to set valid sub-aperture mask")
             raise
         return
+
+    def take_valid_sub_aps(self, flux_fraction=0.5, count=None, timeout=30.0):
+        """
+        Measure the valid SHWFS sub-apertures from the flux they receive.
+
+        Averages the next WFS frames, sums the pixels above the centroiding
+        threshold in each sub-aperture, and keeps the sub-apertures with at
+        least ``flux_fraction`` of the flux of the brightest one. The mask is
+        set with :meth:`set_valid_sub_aps`, so the loop must be built and
+        calibrated afterwards. Store it with :meth:`save_valid_sub_aps`.
+
+        The frames must be dark-subtracted: a background adds the same flux to
+        every sub-aperture.
+
+        Parameters
+        ----------
+        flux_fraction : float, optional
+            Smallest flux to keep, as a fraction (0 to 1) of the brightest
+            sub-aperture. Default is 0.5.
+        count : int, optional
+            Number of frames to average. Defaults to ``ref_slope_count``.
+        timeout : float, optional
+            Longest wait for each frame, in seconds, before ``TimeoutError``.
+            ``None`` waits forever. Default is 30.
+
+        Returns
+        -------
+        numpy.ndarray
+            The new mask, with the shape of ``signal_2d``.
+        """
+        if self.wfs_type != "shwfs":
+            raise ValueError("take_valid_sub_aps needs an SHWFS; PYWFS masks come from the pupils")
+        if not 0 < flux_fraction <= 1:
+            raise ValueError(f"flux_fraction must be in (0, 1], got {flux_fraction}")
+        count = int(self.ref_slope_count if count is None else count)
+        if count < 1:
+            raise ValueError("count must be at least 1")
+        image = self._average_publications("wfs", count, timeout)
+        image = np.where(image > self._shwfs_threshold(), image, 0.0)
+
+        # Same positions as in the centroiding kernels; sub-apertures that do
+        # not fit on the image read 0 there and are not valid.
+        n_reg, int_n = int(self.num_regions), int(self.region_size)
+        starts = [int(round(np.float32(self.sub_ap_spacing) * i)) for i in range(n_reg)]
+        flux = np.zeros((n_reg, n_reg))
+        for i, row in enumerate(starts):
+            for j, col in enumerate(starts):
+                y, x = row + int(self.offset_y), col + int(self.offset_x)
+                if (
+                    y >= 0
+                    and x >= 0
+                    and y + int_n <= image.shape[0]
+                    and x + int_n <= image.shape[1]
+                ):
+                    flux[i, j] = image[y : y + int_n, x : x + int_n].sum()
+        if not flux.max() > 0:
+            raise ValueError("No sub-aperture has flux above the threshold")
+        valid = flux >= flux_fraction * flux.max()
+        mask = np.concatenate([valid, valid])  # x slopes, then y slopes
+        self.set_valid_sub_aps(mask)
+        getattr(self, "logger", logger).info(
+            "Measured %s of %s valid sub-apertures (flux_fraction=%s)",
+            int(valid.sum()),
+            valid.size,
+            flux_fraction,
+        )
+        return mask
 
     def save_valid_sub_aps(self, filename=""):
         """
@@ -1398,7 +1413,31 @@ class SlopesProcess(Component):
 
         return
 
-    def take_ref_slopes(self):
+    def _average_publications(self, stream_name, count, timeout):
+        """Average the next ``count`` writes of a stream, as float64 on the host.
+
+        Reads snapshots without consuming them, so the worker thread still
+        sees every frame.
+        """
+        stream = self._stream_object(stream_name)
+        after = int(stream.count)
+        accum = None
+        for index in range(count):
+            try:
+                publication = stream.read_after_publication(after, timeout=timeout)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"No new {stream_name!r} frame within {timeout} s ({index} of {count} "
+                    "received); are the WFS and slopes components running?"
+                ) from exc
+            after = int(publication.count)
+            frame = _host_array(publication.payload)
+            if accum is None:
+                accum = np.zeros(frame.shape, dtype=np.float64)
+            accum += frame
+        return accum / count
+
+    def take_ref_slopes(self, timeout=30.0):
         """
         Take reference slopes by averaging multiple slope measurements. Number of measurements
         set by ref_slope_count variable.
@@ -1408,8 +1447,17 @@ class SlopesProcess(Component):
         reference) are averaged. Each publication is a private snapshot, so
         the worker thread keeps running meanwhile. GPU-backed signal streams
         (torch tensors) are copied to the host.
+
+        If it fails or is interrupted, the previous reference is put back.
+
+        Parameters
+        ----------
+        timeout : float, optional
+            Longest wait for each frame, in seconds, before ``TimeoutError``.
+            ``None`` waits forever. Default is 30.
         """
         component_logger = getattr(self, "logger", logger)
+        previous = None
         try:
             count = int(self.ref_slope_count)
             if count < 1:
@@ -1417,27 +1465,22 @@ class SlopesProcess(Component):
             component_logger.info("Taking reference slopes using %s frames", count)
             # set_ref_slopes waits for any frame in flight, so every
             # publication after this count used the zero reference.
-            self.set_ref_slopes(np.zeros_like(self.ref_slopes))
-            stream = self._stream_object("signal")
-            after = int(stream.count)
-            accum = None
-            for _ in range(count):
-                publication = stream.read_after_publication(after)
-                after = int(publication.count)
-                frame = _host_array(publication.payload)
-                if accum is None:
-                    accum = np.zeros(frame.shape, dtype=np.float64)
-                accum += frame
-            accum /= count
+            previous = self.ref_slopes
+            self.set_ref_slopes(np.zeros_like(previous))
+            mean_signal = self._average_publications("signal", count, timeout)
             ref_slopes = self.compute_signal_2d(
-                accum.astype(self.signal_dtype),
+                mean_signal.astype(self.signal_dtype),
                 out=np.zeros(self.ref_slopes.shape, dtype=self.signal_dtype),
             )
             self.set_ref_slopes(ref_slopes)
+            previous = None
             component_logger.info("Completed reference slope acquisition")
         except Exception:
             component_logger.exception("Failed to take reference slopes")
             raise
+        finally:
+            if previous is not None:
+                self.set_ref_slopes(previous)
         return
 
     def set_ref_slopes(self, ref_slopes):
@@ -1863,22 +1906,22 @@ class SlopesProcess(Component):
         self._shwfs_reference_products(self._shwfs_threshold())
         component_logger.info("Set SHWFS reference image shape=%s", reference_image.shape)
 
-    def take_reference_image(self, count=None):
+    def take_reference_image(self, count=None, timeout=30.0):
         """
-        Average WFS frames into the SHWFS reference image.
+        Average the next WFS frames into the SHWFS reference image.
 
         Parameters
         ----------
         count : int, optional
             Number of frames to average. Defaults to ``ref_slope_count``.
+        timeout : float, optional
+            Longest wait for each frame, in seconds, before ``TimeoutError``.
+            ``None`` waits forever. Default is 30.
         """
         count = int(self.ref_slope_count if count is None else count)
         if count < 1:
             raise ValueError("count must be at least 1")
-        accum = np.zeros(self.image_shape, dtype=np.float64)
-        for _ in range(count):
-            accum += np.asarray(self.read_image(), dtype=np.float64)
-        self.set_reference_image(accum / count)
+        self.set_reference_image(self._average_publications("wfs", count, timeout))
 
     def save_reference_image(self, filename=""):
         """

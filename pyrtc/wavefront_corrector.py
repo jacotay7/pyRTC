@@ -61,7 +61,9 @@ class WavefrontCorrector(Component):
         ``hadamard``; see :mod:`pyrtc.modal_basis`. Ignored when
         ``m2c_file`` is set. Without either, ``M2C`` is the identity.
     floating_influence_radius : int, optional
-        Radius for floating influence. Default is 1.
+        Radius, in actuator pitches, of the Gaussian that slaves a dead
+        actuator to its neighbours. 0 holds dead actuators at the flat.
+        Default is 1.
     frame_delay : int, optional
         Frame delay. Default is 0.
     save_file : str, optional
@@ -141,10 +143,22 @@ class WavefrontCorrector(Component):
     _limit_cache = None
     _saturated_frames = 0
     _last_saturation_warning = 0.0
+    _last_finite_shape = None
+    _nonfinite_commands = 0
+    _command_nonfinite = False
+    _last_nonfinite_warning = float("-inf")
 
     def __init__(self, conf) -> None:
         try:
             super().__init__(conf)
+
+            if self.gpu_device is not None:
+                # The per-frame kernel is numba and needs NumPy arrays, and the
+                # loop writes its commands from the CPU.
+                self.logger.warning(
+                    "Wavefront correctors run on the CPU; ignoring gpu_device=%s", self.gpu_device
+                )
+                self.gpu_device = None
 
             self.name = conf["name"]
             self.num_actuators = conf["num_actuators"]
@@ -158,14 +172,13 @@ class WavefrontCorrector(Component):
                 self.output_stream_name("wfc"),
                 (self.num_modes,),
                 np.float32,
-                gpu_device=self.gpu_device,
             )
             self.register_output_stream("wfc", self.correction_vector)
             # The corrector also consumes the commands the loop writes to the
             # same stream; as a registered input it forwards their frame id
             # to ``wfc_2d``.
             self.register_input_stream("wfc", self.correction_vector)
-            # Pre-allocated hot-path read buffer (ignored for GPU streams).
+            # Pre-allocated hot-path read buffer.
             self._wfc_buffer = np.empty((self.num_modes,), dtype=np.float32)
             self.correction_vector_2d = None
 
@@ -275,7 +288,10 @@ class WavefrontCorrector(Component):
             Flat shape to set.
         """
         try:
-            self.flat = flat.astype(self.flat.dtype)
+            flat = flat.astype(self.flat.dtype)
+            if not np.isfinite(flat).all():
+                raise ValueError("flat must not contain NaN or infinity")
+            self.flat = flat
             self.logger.info("Updated flat shape")
         except Exception:
             self.logger.exception("Failed to update flat shape")
@@ -329,7 +345,6 @@ class WavefrontCorrector(Component):
                     self.output_stream_name("wfc_2d"),
                     self.layout.shape,
                     np.float32,
-                    gpu_device=self.gpu_device,
                 )
                 self.register_output_stream("wfc_2d", self.correction_vector_2d)
                 self.write_stream("wfc_2d", np.zeros(self.layout.shape, dtype=np.float32))
@@ -357,6 +372,10 @@ class WavefrontCorrector(Component):
         """
         Deactivate specified actuators. Actuators are assumed to be floating
 
+        Each dead actuator is commanded with a Gaussian-weighted mean of the
+        live actuators around it (``floating_influence_radius``). One without
+        live neighbours in reach, or with a radius of 0, is held at the flat.
+
         Parameters
         ----------
         actuators : list of int
@@ -374,24 +393,7 @@ class WavefrontCorrector(Component):
                     raise Exception(
                         "Layout must be 2 dimensions to float actuators. To remove dead actuators, remove them from the M2C. OR set the layout to be 2D and the floating_influence_radius to a 0"
                     )
-                act_to_float_mask = np.zeros_like(self.index_map)
-                for act in actuators:
-                    act_to_float_mask[np.where(self.index_map == act + 1)] = 1
-                    self.actuator_status[act] = False
-
-                for act in actuators:
-                    i, j = np.where(self.index_map == act + 1)
-                    inlfluence_map = gaussian_2d_grid(
-                        i, j, self.floating_influence_radius, self.layout.shape[0]
-                    )
-                    inlfluence_map *= self.layout * (1 - act_to_float_mask)
-                    inlfluence_map /= np.sum(inlfluence_map)
-                    inlfluence_map[inlfluence_map < np.max(inlfluence_map) / 10] = 0
-                    self.float_matrix[act] = inlfluence_map[self.layout > 0]
-
-                m2c_source = getattr(self, "m2c_source", "custom")
-                self.set_m2c(self.M2C)
-                self.m2c_source = m2c_source
+                self._set_actuator_status(actuators, False)
                 self.logger.info("Deactivated actuators %s", actuators)
             else:
                 logger.warning("No layout set for DM")
@@ -411,19 +413,56 @@ class WavefrontCorrector(Component):
             List of actuator indices to reactivate.
         """
         try:
-            for act in actuators:
-                self.actuator_status[act] = True
-            self.float_matrix = np.eye(self.num_actuators, dtype=self.flat.dtype)
-            acts_to_deactivate = [
-                i for i in range(self.num_actuators) if not self.actuator_status[i]
-            ]
-            if len(acts_to_deactivate) > 0:
-                self.deactivate_actuators(acts_to_deactivate)
+            self._set_actuator_status(actuators, True)
             self.logger.info("Reactivated actuators %s", actuators)
         except Exception:
             self.logger.exception("Failed to reactivate actuators %s", actuators)
             raise
         return
+
+    def _set_actuator_status(self, actuators, active: bool) -> None:
+        """Mark actuators live or dead, then rebuild ``float_matrix`` and ``f_M2C``."""
+
+        actuators = np.asarray(actuators, dtype=int).reshape(-1)
+        if np.any((actuators < 0) | (actuators >= self.num_actuators)):
+            raise ValueError(f"actuator indices must be in [0, {self.num_actuators})")
+        status = self.actuator_status.copy()
+        status[actuators] = active
+        float_matrix = self._build_float_matrix(status)
+        self.actuator_status = status
+        self.float_matrix = float_matrix
+        self.f_M2C = float_matrix @ self.M2C
+
+    def _build_float_matrix(self, status) -> np.ndarray:
+        """Return the matrix that slaves every dead actuator to its live neighbours.
+
+        It is always built for all dead actuators together, so none of them is
+        slaved to another dead one.
+        """
+
+        float_matrix = np.eye(self.num_actuators, dtype=self.flat.dtype)
+        isolated = []
+        for act in np.flatnonzero(~status):
+            float_matrix[act] = 0
+            row, column = np.argwhere(self.index_map == act + 1)[0]
+            height, width = self.layout.shape
+            with np.errstate(invalid="ignore"):  # a tiny radius underflows to 0 / 0
+                weights = gaussian_2d_grid(
+                    row, column, self.floating_influence_radius, max(height, width)
+                )[:height, :width][self.layout]
+            weights = np.where(status, weights, 0.0)
+            weights[weights < np.max(weights) / 10] = 0
+            total = np.sum(weights)
+            if total > 0:
+                float_matrix[act] = weights / total
+            else:
+                isolated.append(int(act))
+        if isolated:
+            self.logger.warning(
+                "Dead actuators %s have no live neighbour within reach; holding them at the flat",
+                isolated,
+            )
+        return float_matrix
 
     def set_m2c(self, M2C):
         """
@@ -509,6 +548,12 @@ class WavefrontCorrector(Component):
                 self.logger.info("No M2C file or basis configured; using identity basis")
                 return
 
+            expected = (self.num_actuators, int(self.correction_vector.shape[0]))
+            if tuple(M2C.shape) != expected:
+                raise ValueError(
+                    f"M2C file {filename} has shape {M2C.shape}; this corrector needs "
+                    f"(num_actuators, num_modes) = {expected}"
+                )
             self.set_m2c(M2C)
             self.m2c_source = "file"
             self.logger.info("Loaded M2C matrix from %s", filename)
@@ -620,23 +665,30 @@ class WavefrontCorrector(Component):
         """
         Send the current correction to the hardware. Nominally, this function is overwritten by the
         child hardware class and registered to the real-time loop from the config.
+
+        A command that is not finite never reaches ``current_shape``: the last
+        finite one (or the flat) is applied again and :meth:`safety_status`
+        raises an alert.
         """
         # Read a new modal correction in M2C basis
         self.current_correction = self.read_stream("wfc", out=self._wfc_buffer)
+        # Compute the new shape in zonal basis
+        shape = ModaltoZonalWithFlat(self.current_correction, self.f_M2C, self.flat)
+        # Clipping to the command limits would let a NaN through.
+        if np.isfinite(shape).all():
+            self._command_nonfinite = False
+            self._last_finite_shape = shape
+        else:
+            shape = self._hold_nonfinite_command()
         # If we added a frame delay
         if self.frame_delay > 0:
             # Roll back shape buffer by 1
             self.shape_buffer[:-1] = self.shape_buffer[1:]
-            # Compute a new shape in zonal basis
-            self.shape_buffer[-1] = ModaltoZonalWithFlat(
-                self.current_correction, self.f_M2C, self.flat
-            )
+            self.shape_buffer[-1] = shape
             # Set the current shape
             self.current_shape = self.shape_buffer[0]
         else:
-            self.current_shape = ModaltoZonalWithFlat(
-                self.current_correction, self.f_M2C, self.flat
-            )
+            self.current_shape = shape
 
         lower, upper = self.command_limits()
         if lower is not None or upper is not None:
@@ -655,6 +707,21 @@ class WavefrontCorrector(Component):
             self.write_stream("wfc_2d", self.correction_vector_2d_template)
         # Overwrite with hardware instructions after this to send to hardware
         return
+
+    def _hold_nonfinite_command(self):
+        """Count a non-finite command and return the shape to apply instead."""
+
+        self._command_nonfinite = True
+        self._nonfinite_commands += 1
+        now = time.monotonic()
+        if now - self._last_nonfinite_warning > 10.0:
+            self._last_nonfinite_warning = now
+            getattr(self, "logger", logger).warning(
+                "Rejected a non-finite command (%s so far); holding the last finite shape. "
+                "Flatten to recover if the loop state is non-finite",
+                self._nonfinite_commands,
+            )
+        return self.flat if self._last_finite_shape is None else self._last_finite_shape
 
     def _record_saturation(self, saturated: int) -> None:
         self.saturated_actuators = saturated
@@ -679,11 +746,12 @@ class WavefrontCorrector(Component):
         return "a command limit"
 
     def safety_status(self) -> dict:
-        """Return actuator-saturation state for manager status and the GUI.
+        """Return saturation and command state for manager status and the GUI.
 
         ``saturated_actuators`` counts actuators at a command limit
-        (``command_cap``, ``command_min``, ``command_max``) in the last command; ``saturated_frames`` counts commands with any. ``alerts``
-        lists human-readable problems (empty when healthy).
+        (``command_cap``, ``command_min``, ``command_max``) in the last command; ``saturated_frames`` counts commands with any.
+        ``nonfinite_commands`` counts commands rejected because they held a
+        NaN or infinity. ``alerts`` lists human-readable problems (empty when healthy).
         """
 
         fraction = self.saturated_actuators / max(1, self.num_actuators)
@@ -694,12 +762,17 @@ class WavefrontCorrector(Component):
                 f"{self.saturated_actuators}/{self.num_actuators} actuators at "
                 f"{self._limit_label()}"
             )
+        if self._command_nonfinite:
+            alerts.append(
+                f"command is not finite; last shape held ({self._nonfinite_commands} rejected)"
+            )
         return {
             "command_cap": self.command_cap,
             "saturated_actuators": self.saturated_actuators,
             "saturated_fraction": fraction,
             "saturated_frames": self._saturated_frames,
             "saturation_warn_fraction": self.saturation_warn_fraction,
+            "nonfinite_commands": self._nonfinite_commands,
             "alerts": alerts,
         }
 

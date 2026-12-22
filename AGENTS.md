@@ -199,7 +199,8 @@ ruff check . && ruff format --check .    # lint, as in CI
   display-bound Qt windows are omitted.
 - `tests/testsupport.py` provides `private_stream` (a real pyshmem stream with a
   unique name, unlinked after each test), `publishing_chain` (a background
-  producer stamping frame ids through several streams), `StaticStream`
+  producer stamping frame ids through several streams), `frame_producer`
+  (writes given frames round-robin to one stream), `StaticStream`
   (republishes one frame, for telemetry), `bare_component` (a component
   built without `__init__` but with real stream state, for single-method
   tests), `prefix_system_streams` (renames every stream in a loaded system

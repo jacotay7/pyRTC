@@ -168,20 +168,6 @@ def pseudo_open_loop_slopes(slopes, f_im, correction):
     return slopes - np.dot(f_im, correction)
 
 
-@jit(nopython=True, nogil=True, cache=True, fastmath=True)
-def update_correction(
-    correction=np.array([], dtype=np.float32),
-    g_cm=np.array([[]], dtype=np.float32),
-    slopes=np.array([], dtype=np.float32),
-):
-    """Update an existing correction using a pre-scaled control matrix."""
-
-    return correction - np.dot(g_cm, slopes)
-
-
-# @jit(nopython=True)
-
-
 class Loop(Component):
     """
     Real-time controller that closes the adaptive optics loop.
@@ -210,7 +196,7 @@ class Loop(Component):
         residual wavefront, from simulation or calibration). Gains are divided
         by them to compensate. Default: all 1.
     leaky_gain : float, optional
-        Leaky integrator gain. Default is 0.0.
+        Leak of ``leaky_integrator`` and ``pid_integrator``. Default is 0.0.
     predictor : dict, optional
         Predictive control for :meth:`predictive_integrator` (see
         :mod:`pyrtc.predictive`): ``type`` (``persistence``, ``ar_kalman``,
@@ -227,7 +213,9 @@ class Loop(Component):
     num_iters_im : int, optional
         Number of iterations for interaction matrix computation. Default is 100.
     delay : int, optional
-        Delay for corrections. Default is 0.
+        Frames from a command until the first signal frame that shows it, used
+        by the ``docrime`` calibration. 0 uses the round trip measured by
+        :meth:`check_round_trip`. Default is 0.
     im_method : str, optional
         Interaction-matrix calibration method: ``push-pull`` (one mode at a
         time), ``hadamard`` (multiplexed push-pull over Hadamard patterns) or
@@ -267,7 +255,9 @@ class Loop(Component):
     d_gain : float, optional
         Derivative gain for PID integrator. Default is 0.0.
     control_limits : list, optional
-        Control limits for PID integrator. Default is [-inf, inf].
+        ``[lower, upper]`` limits on each mode's PID output. While a mode's
+        output is at a limit, its integral does not grow further. Default is
+        [-inf, inf].
     integral_limits : list, optional
         Integral limits for PID integrator. Default is [-inf, inf].
     absolute_limits : list, optional
@@ -325,8 +315,6 @@ class Loop(Component):
         Gain for the integrator.
     leaky_gain : float
         Leaky integrator gain.
-    perturb_amp : float
-        Perturbation amplitude.
     hardware_delay : float
         Delay for the hardware.
     poke_amp : float
@@ -334,7 +322,7 @@ class Loop(Component):
     num_iters_im : int
         Number of iterations for interaction matrix computation.
     delay : int
-        Delay for corrections.
+        Command-to-signal lag for ``docrime``, in frames (0: measured).
     im_method : str
         Method for interaction matrix computation (lower case).
     im_settle_frames : int
@@ -366,7 +354,8 @@ class Loop(Component):
         ``tikhonov``.
     conditioning : float or None
         Optional target conditioning number used to truncate small singular
-        values when computing the control matrix.
+        values when computing the control matrix. ``None`` drops only modes
+        the sensor does not see at all; set it for a noisy IM.
     tikhonov_reg : float
         Tikhonov regularization strength used when ``cm_method`` is
         ``tikhonov``.
@@ -438,6 +427,9 @@ class Loop(Component):
     _stale_events = 0
     _last_watchdog_action = None
     _producer_alive = None
+    _nonfinite_frames = 0
+    _signal_nonfinite = False
+    _last_nonfinite_warning = float("-inf")
     # Frames that must agree before check_round_trip treats the signal as settled.
     _ROUND_TRIP_WINDOW = 5
 
@@ -493,10 +485,17 @@ class Loop(Component):
             self.name = "Loop"
             self.conf = conf
 
-            # Read wfs signal's metadata and open a stream to the shared memory
-            self.signal_shm = open_stream(
-                self.input_stream_name("signal"), gpu_device=self.gpu_device
-            )
+            if self.gpu_device is not None:
+                # The integrators are numba kernels, which cannot take the torch
+                # tensors that a GPU-attached stream returns.
+                self.logger.warning(
+                    "Loop integrators run on the CPU; ignoring gpu_device=%s", self.gpu_device
+                )
+                self.gpu_device = None
+
+            # Read wfs signal's metadata and open a stream to the shared memory.
+            # A GPU-backed signal is read through its CPU mirror.
+            self.signal_shm = open_stream(self.input_stream_name("signal"))
             self.signal_shape = tuple(self.signal_shm.shape)
             self.signal_dtype = np.dtype(self.signal_shm.dtype)
             self.register_input_stream("signal", self.signal_shm)
@@ -504,7 +503,15 @@ class Loop(Component):
             self.null_signal = np.zeros(self.signal_shape, dtype=self.signal_dtype)
 
             # Read wfc metadata and open a stream to the shared memory
-            self.wfc_shm = open_stream(self.output_stream_name("wfc"), gpu_device=self.gpu_device)
+            self.wfc_shm = open_stream(self.output_stream_name("wfc"))
+            if self.wfc_shm.gpu_enabled:
+                # A CPU write reaches only the mirror, so the corrector would
+                # keep reading its old command from the GPU.
+                self.wfc_shm.close()
+                raise ValueError(
+                    f"Stream {self.output_stream_name('wfc')!r} is GPU-backed, and the loop can "
+                    "only write CPU streams; create it without gpu_device"
+                )
             self.wfc_shape = tuple(self.wfc_shm.shape)
             self.wfc_dtype = np.dtype(self.wfc_shm.dtype)
             self.register_output_stream("wfc", self.wfc_shm)
@@ -513,7 +520,6 @@ class Loop(Component):
             self.num_dropped_modes = set_from_config(self.conf, "num_dropped_modes", 0)
             self.num_active_modes = self.num_modes - self.num_dropped_modes
             self.flat = np.zeros(self.num_modes, dtype=self.wfc_dtype)
-            self.null_correction = np.zeros_like(self.flat)
             self._correction_buffer = np.zeros_like(self.flat)
 
             self.im = np.zeros((self.signal_size, self.num_modes), dtype=self.signal_dtype)
@@ -527,7 +533,6 @@ class Loop(Component):
             self.gain = set_from_config(self.conf, "gain", 0.1)
             self.leaky_gain = set_from_config(self.conf, "leaky_gain", 0.0)
             self.configure_predictor(set_from_config(self.conf, "predictor", None))
-            self.perturb_amp = 0
             self.hardware_delay = set_from_config(self.conf, "hardware_delay", 0.0)
             self.poke_amp = set_from_config(self.conf, "poke_amp", 1e-2)
             self.num_iters_im = set_from_config(self.conf, "num_iters_im", 100)
@@ -577,11 +582,7 @@ class Loop(Component):
             self.integral_limits = set_from_config(self.conf, "integral_limits", [-np.inf, np.inf])
             self.absolute_limits = set_from_config(self.conf, "absolute_limits", [-np.inf, np.inf])
             self.derivative_filter = set_from_config(self.conf, "derivative_filter", 0.1)
-            self.integral = 0
-
-            self.previous_wf_error = np.zeros_like(self.read_stream("wfc", block=False))
-            self.previous_derivative = np.zeros_like(self.previous_wf_error)
-            self.control_output = np.zeros_like(self.previous_wf_error)
+            self.reset_controller()
 
             # Pre-allocated hot-path read buffers (ignored for GPU streams).
             self._signal_buffer = np.empty(self.signal_shape, dtype=self.signal_dtype)
@@ -726,24 +727,6 @@ class Loop(Component):
             component_logger.info("Set loop gain to %s", gain)
         except Exception:
             component_logger.exception("Failed to set loop gain to %s", gain)
-            raise
-        return
-
-    def set_peturb_amp(self, amp):
-        """
-        Set the perturbation amplitude.
-
-        Parameters
-        ----------
-        amp : float
-            Amplitude to set.
-        """
-        component_logger = getattr(self, "logger", logger)
-        try:
-            self.perturb_amp = amp
-            component_logger.info("Set perturbation amplitude to %s", amp)
-        except Exception:
-            component_logger.exception("Failed to set perturbation amplitude to %s", amp)
             raise
         return
 
@@ -1009,19 +992,49 @@ class Loop(Component):
         self.im = im.astype(self.signal_dtype)
         return
 
+    def _docrime_lag(self) -> int:
+        """Return the command-to-signal lag, in frames, that DOCRIME correlates at.
+
+        A signal frame cannot show a command sent after it was read, so the
+        lag is at least 1. At a wrong lag the IM is only noise.
+        """
+
+        component_logger = getattr(self, "logger", logger)
+        measured = getattr(self, "last_round_trip_frames", None)
+        if self.delay < 1:
+            if measured is None:
+                component_logger.warning(
+                    "DOCRIME: no 'delay' configured and no measured round trip; assuming a "
+                    "lag of 1 frame. Run check_round_trip() or set 'delay'"
+                )
+                return 1
+            return int(measured)
+        if measured is not None and int(measured) != int(self.delay):
+            component_logger.warning(
+                "DOCRIME correlates at the configured delay=%s frame(s), but the measured round "
+                "trip is %s; the interaction matrix is noise if the configured value is wrong "
+                "(delay=0 uses the measured one)",
+                self.delay,
+                measured,
+            )
+        return int(self.delay)
+
     def docrime_im(self):
         """
         Compute the interaction matrix using the DOCRIME method.
+
+        Sends a new random command every frame and correlates each signal
+        frame with the command sent ``delay`` frames earlier.
         """
+        lag = self._docrime_lag()
+        self.docrime_buffer = np.zeros((1 + lag, self.num_modes, 1), dtype=self.wfc_dtype)
+
         # Send the flat command to the WFC
         self.flatten()
 
         # Get a correction to set the shape
         correction = self.flat.copy()
         correction = correction.reshape(correction.size, 1)
-
-        # Have a history of corrections
-        # corrections = np.zeros((1+self.delay, *correction.shape), dtype=correction.dtype)
 
         # Get an initial slope reading to set shapes
         slopes = self.null_signal.copy()
@@ -1184,13 +1197,46 @@ class Loop(Component):
             )
             raise
 
+    def reset_controller(self):
+        """
+        Clear the state the integrators keep between frames.
+
+        That is the PID integral, errors and output, and the commands
+        :meth:`predictive_integrator` remembers. The correction itself, the
+        gains and a fitted predictor are kept. :meth:`flatten` and
+        :meth:`start` call this.
+        """
+
+        self.integral = 0
+        self.previous_wf_error = np.zeros_like(self.flat)
+        self.previous_derivative = np.zeros_like(self.flat)
+        self.control_output = np.zeros_like(self.flat)
+        sent = getattr(self, "_sent_commands", None)
+        if sent is not None:
+            sent.clear()
+
+    def start(self):
+        """
+        Close the loop: start or resume the registered integrators.
+
+        A stopped loop starts with a clean controller state (see
+        :meth:`reset_controller`) from the correction now on the corrector.
+        """
+        if not self.running:
+            self.reset_controller()
+        super().start()
+
     def flatten(self):
         """
         Send the flat correction to the wavefront corrector.
+
+        Also clears the controller state (see :meth:`reset_controller`), so the
+        loop does not push back towards the old correction.
         """
         component_logger = getattr(self, "logger", logger)
         try:
             self.send_to_wfc(self.flat)
+            self.reset_controller()
             component_logger.info("Flattened loop correction")
         except Exception:
             component_logger.exception("Failed to flatten loop correction")
@@ -1284,9 +1330,12 @@ class Loop(Component):
         return best_fit["conditioning"], best_fit
 
     def get_singular_values(self) -> np.ndarray:
-        if self.im.size == 0:
+        """Return the singular values that ``compute_cm`` inverts (dropped modes left out)."""
+
+        active_im = self.im[:, : self.num_active_modes]
+        if active_im.size == 0:
             return np.array([], dtype=np.float64)
-        return np.linalg.svd(self.im, compute_uv=False)
+        return np.linalg.svd(active_im, compute_uv=False)
 
     def suggest_conditioning_number(self):
         singular_values = self.get_singular_values()
@@ -1368,7 +1417,7 @@ class Loop(Component):
                 np.array([], dtype=bool),
             )
 
-        singular_values = np.linalg.svd(matrix, compute_uv=False)
+        U, singular_values, Vh = np.linalg.svd(matrix, full_matrices=False)
         if singular_values.size == 0 or singular_values[0] <= 0:
             return (
                 np.zeros((num_modes, matrix.shape[0]), dtype=self.cm.dtype),
@@ -1376,8 +1425,20 @@ class Loop(Component):
                 np.zeros_like(singular_values, dtype=bool),
             )
 
-        U, singular_values, Vh = np.linalg.svd(matrix, full_matrices=False)
-        retained = singular_values > 0
+        # Rounding the IM to float32 perturbs its singular values by up to about
+        # eps * ||IM||_F. Smaller ones are modes the sensor does not see, and
+        # inverting them would multiply noise by a huge factor.
+        floor = np.finfo(np.float32).eps * np.linalg.norm(singular_values)
+        retained = singular_values > floor
+        unseen = int(np.count_nonzero(~retained))
+        if unseen:
+            getattr(self, "logger", logger).warning(
+                "The interaction matrix is rank deficient: left %s of %s singular values out of "
+                "the control matrix (below float32 rounding); the sensor does not see those "
+                "combinations of modes",
+                unseen,
+                singular_values.size,
+            )
         if conditioning is not None:
             retained &= singular_values >= (singular_values[0] / conditioning)
 
@@ -1385,8 +1446,6 @@ class Loop(Component):
         if method == "svd":
             inverse_singular_values[retained] = 1.0 / singular_values[retained]
         else:
-            if tikhonov_reg < 0:
-                raise ValueError("tikhonov_reg must be non-negative")
             inverse_singular_values[retained] = singular_values[retained] / (
                 singular_values[retained] ** 2 + tikhonov_reg**2
             )
@@ -1408,7 +1467,8 @@ class Loop(Component):
             the configured ``num_dropped_modes``.
         conditioning : float, optional
             Optional target conditioning number. Singular values below
-            ``max(s) / conditioning`` are discarded.
+            ``max(s) / conditioning`` are discarded. Values below the rounding
+            error of a float32 IM are always discarded, with a warning.
         tikhonov_reg : float, optional
             Tikhonov regularization strength used when ``method`` is
             ``tikhonov``. Defaults to the configured ``tikhonov_reg``.
@@ -1426,6 +1486,13 @@ class Loop(Component):
                 requested_conditioning = float(requested_conditioning)
                 if requested_conditioning <= 1:
                     raise ValueError("conditioning must be greater than 1 when provided")
+            if not 0 <= requested_dropped_modes < self.num_modes:
+                raise ValueError(
+                    f"num_dropped_modes must be in [0, num_modes={self.num_modes}), "
+                    f"got {requested_dropped_modes}"
+                )
+            if requested_tikhonov < 0:
+                raise ValueError("tikhonov_reg must be non-negative")
 
             self.num_dropped_modes = requested_dropped_modes
             self.cm_method = method
@@ -1436,8 +1503,6 @@ class Loop(Component):
             if record is not None and record.shape[1] != self.num_active_modes:
                 # The controlled modes changed: the predictor must be refitted.
                 self.configure_predictor(self._predictor_conf)
-            if self.num_active_modes < 0:
-                raise ValueError("Invalid number of modes used in CM. Check num_dropped_modes")
             active_im = self.im[:, : self.num_active_modes]
             inverse, singular_values, retained = self._compute_inverse_from_svd(
                 active_im,
@@ -1473,7 +1538,6 @@ class Loop(Component):
             raise
         return
 
-    # @jit(nopython=True)
     def update_correction_pol(
         self, correction=np.array([], dtype=np.float32), slopes=np.array([], dtype=np.float32)
     ):
@@ -1493,7 +1557,6 @@ class Loop(Component):
             Updated correction vector.
         """
         # Compute POL Slopes s_{POL} = s_{RES} + im*c_{n-1}
-        # print(f'slopes: {slopes.shape}, im: {self.im.shape}, corr: {correction.shape}')
         s_pol = slopes - self.f_im @ correction
 
         # Update Command Vector c_n = g*CM*s_{POL} + (1 − g) c_{n-1}  https://arxiv.org/pdf/1903.12124.pdf Eq 3
@@ -1527,7 +1590,7 @@ class Loop(Component):
                 lambda: leaky_integrator_numba(
                     signal,
                     self.g_cm,
-                    wfc.squeeze(),
+                    wfc.reshape(-1),
                     scratch,
                     np.float32(self.leaky_gain),
                     self.num_active_modes,
@@ -1558,7 +1621,12 @@ class Loop(Component):
         component_logger.info("Warmed up loop kernels in %.3f s", time.perf_counter() - start)
 
     def _read_signal(self, out=None):
-        """Read the next ``signal`` frame, or return ``None`` if the input is stale.
+        """Read the next ``signal`` frame, or return ``None`` if there is no usable one.
+
+        A frame holding a NaN or infinity is dropped and counted (see
+        :meth:`safety_status`). The integrators take their state from the last
+        correction, so using it once would leave every later correction
+        non-finite.
 
         With the watchdog enabled, waiting longer than ``watchdog_timeout``
         for a new frame marks the input stale and applies
@@ -1567,15 +1635,34 @@ class Loop(Component):
         """
 
         if self.watchdog_timeout is None:
-            return self.read_stream("signal", out=out)
-        try:
-            frame = self.read_stream("signal", out=out, timeout=self.watchdog_timeout)
-        except TimeoutError:
-            self._on_input_stale()
+            frame = self.read_stream("signal", out=out)
+        else:
+            try:
+                frame = self.read_stream("signal", out=out, timeout=self.watchdog_timeout)
+            except TimeoutError:
+                self._on_input_stale()
+                return None
+            if self._stale_since is not None:
+                self._on_input_recovered()
+        if isinstance(frame, np.ndarray) and not np.isfinite(frame).all():
+            self._on_nonfinite_signal(frame)
             return None
-        if self._stale_since is not None:
-            self._on_input_recovered()
+        self._signal_nonfinite = False
         return frame
+
+    def _on_nonfinite_signal(self, frame):
+        self._signal_nonfinite = True
+        self._nonfinite_frames += 1
+        now = time.monotonic()
+        if now - self._last_nonfinite_warning > 10.0:
+            self._last_nonfinite_warning = now
+            getattr(self, "logger", logger).warning(
+                "Skipped a signal frame with %s non-finite value(s) of %s (%s frames skipped so "
+                "far); holding the last correction",
+                int(np.count_nonzero(~np.isfinite(frame))),
+                frame.size,
+                self._nonfinite_frames,
+            )
 
     def _on_input_stale(self):
         if self._stale_since is not None:
@@ -1614,9 +1701,10 @@ class Loop(Component):
         )
 
     def safety_status(self) -> dict:
-        """Return the watchdog state for manager status and the GUI.
+        """Return the watchdog and input state for manager status and the GUI.
 
-        ``alerts`` lists human-readable problems (empty when healthy).
+        ``nonfinite_frames`` counts the ``signal`` frames skipped because they
+        held a NaN or infinity. ``alerts`` lists human-readable problems (empty when healthy).
         """
 
         stale = self._stale_since is not None
@@ -1629,6 +1717,11 @@ class Loop(Component):
                 f"signal stale for {time.time() - self._stale_since:.1f} s ({detail}); "
                 f"action={self.watchdog_action}"
             )
+        if self._signal_nonfinite:
+            alerts.append(
+                f"signal has non-finite values; correction held "
+                f"({self._nonfinite_frames} frames skipped)"
+            )
         return {
             "watchdog_timeout": self.watchdog_timeout,
             "watchdog_action": self.watchdog_action,
@@ -1637,6 +1730,7 @@ class Loop(Component):
             "stale_events": self._stale_events,
             "producer_alive": self._producer_alive,
             "last_action": self._last_watchdog_action,
+            "nonfinite_frames": self._nonfinite_frames,
             "alerts": alerts,
         }
 
@@ -1717,7 +1811,7 @@ class Loop(Component):
         if slopes is None:
             return
         num_active = int(self.num_active_modes)
-        current = self.read_stream("wfc", block=False, out=self._wfc_buffer).squeeze()
+        current = self.read_stream("wfc", block=False, out=self._wfc_buffer).reshape(-1)
         residual = self.cm[:num_active] @ slopes
         sent = self._sent_commands
         applied = sent[0] if len(sent) == sent.maxlen else current[:num_active]
@@ -1743,13 +1837,12 @@ class Loop(Component):
         if residual_slopes is None:
             return
         current_correction = self.read_stream("wfc", block=False, out=self._wfc_buffer)
-        # print(f'slopes: {residual_slopes.shape}, im: {self.im.shape}, corr: {current_correction.shape}')
 
         new_correction = self.update_correction_pol(
             correction=current_correction, slopes=residual_slopes
         )
         new_correction[self.num_active_modes :] = 0
-        self.send_to_wfc(self._limit_correction(new_correction))
+        self.send_to_wfc(self._limit_correction(new_correction), slopes=residual_slopes)
 
         return
 
@@ -1763,7 +1856,7 @@ class Loop(Component):
         new_correction = leaky_integrator_numba(
             slopes,
             self.g_cm,
-            self.read_stream("wfc", block=False, out=self._wfc_buffer).squeeze(),
+            self.read_stream("wfc", block=False, out=self._wfc_buffer).reshape(-1),
             self._correction_buffer,
             np.float32(0),  # No leak
             self.num_active_modes,
@@ -1781,7 +1874,7 @@ class Loop(Component):
         new_correction = leaky_integrator_numba(
             slopes,
             self.g_cm,
-            self.read_stream("wfc", block=False, out=self._wfc_buffer).squeeze(),
+            self.read_stream("wfc", block=False, out=self._wfc_buffer).reshape(-1),
             self._correction_buffer,
             np.float32(self.leaky_gain),
             self.num_active_modes,
@@ -1792,6 +1885,12 @@ class Loop(Component):
     def pid_integrator_pol(self):
         """
         PID integrator using the pseudo-open loop slopes.
+
+        The error of each controlled mode is its command minus the one that
+        would cancel the pseudo open-loop disturbance, so P, I and D all act on
+        an error that goes to zero. With ``i_gain`` and ``d_gain`` at 0 this is
+        :meth:`standard_integrator_pol` with gain ``p_gain``. As there,
+        ``leaky_gain`` does not apply.
         """
         slopes = self._read_signal(out=self._signal_buffer)
         if slopes is None:
@@ -1801,9 +1900,9 @@ class Loop(Component):
         pol_slopes = pseudo_open_loop_slopes(
             slopes, self.f_im, correction.astype(self.f_im.dtype, copy=False)
         )
-        return self.pid_integrator(slopes=pol_slopes, correction=correction)
+        return self.pid_integrator(slopes=pol_slopes, correction=correction, pol=True)
 
-    def pid_integrator(self, slopes=None, correction=None):
+    def pid_integrator(self, slopes=None, correction=None, pol=False):
         """
         PID integrator.
 
@@ -1813,6 +1912,9 @@ class Loop(Component):
             Current slopes vector. If not provided, reads from shared memory.
         correction : numpy.ndarray, optional
             Current correction vector. If not provided, reads from shared memory.
+        pol : bool, optional
+            Whether ``slopes`` are pseudo open-loop slopes (see
+            :meth:`pid_integrator_pol`). Default is False.
         """
         if slopes is None:
             slopes = self._read_signal()
@@ -1823,6 +1925,12 @@ class Loop(Component):
 
         # Compute raw error term (numba accelerated)
         wf_error = comp_correction(cm=self.cm, slopes=slopes)
+        leak = self.leaky_gain
+        if pol:
+            # ``wf_error`` is the whole disturbance here, not what is left of it
+            # after the correction. Integrating it would ramp without bound.
+            wf_error = wf_error + correction
+            leak = 0.0
         derivative = wf_error - self.previous_wf_error
 
         # Apply low-pass filter to the derivative to reduce noise
@@ -1831,17 +1939,16 @@ class Loop(Component):
             + (1 - self.derivative_filter) * self.previous_derivative
         )
 
-        # Update integral (anti-windup: conditional integration)
-        # not_output_limiting = self.control_limits[0] is None or self.control_limits[1] is None
-        is_clipped = np.any(self.control_output == self.control_limits[0]) or np.any(
-            self.control_output == self.control_limits[1]
+        # Update integral (anti-windup: conditional integration). A mode stops
+        # integrating only while its last output was at a limit and its error
+        # would push it further, so it recovers when the error reverses.
+        push = self.i_gain * wf_error
+        saturated = ((self.control_output >= self.control_limits[1]) & (push > 0)) | (
+            (self.control_output <= self.control_limits[0]) & (push < 0)
         )
-        # Check to make sure we aren't actively clipping the correction
-        if not is_clipped:
-            # Add to integral
-            self.integral += wf_error
-            # Clip integral term
-            self.integral = np.clip(self.integral, *self.integral_limits)
+        self.integral = np.clip(
+            np.where(saturated, self.integral, self.integral + wf_error), *self.integral_limits
+        )
 
         # Calculate PID output
         control_output = (
@@ -1852,7 +1959,7 @@ class Loop(Component):
 
         # Get new correction vector from the control output
         new_correction = (
-            1 - self.leaky_gain
+            1 - leak
         ) * correction - control_output  # Negative control direction is convention for pyrtc
 
         # Remove anything in non-corrected modes (might be redundant)
@@ -1883,8 +1990,8 @@ class Loop(Component):
                 .reshape(self.docrime_buffer[0].shape)
             )
 
-            # Adds to end of buffer (i.e. pos -1)
-            add_to_buffer(self.docrime_buffer, rand_shape)
+            unperturbed = correction.copy()
+            unperturbed[self.num_active_modes :] = 0
 
             rand_shape = rand_shape.astype(correction.dtype).reshape(correction.shape)
 
@@ -1894,6 +2001,14 @@ class Loop(Component):
                 correction[self.num_active_modes :] = rand_shape[self.num_active_modes :]
             else:
                 correction = rand_shape
+
+            if self._correction_limits is not None:
+                correction = self._limit_correction(correction)
+                # Correlate with the perturbation that is left after clipping.
+                rand_shape = correction - unperturbed
+
+            # Adds to end of buffer (i.e. pos -1)
+            add_to_buffer(self.docrime_buffer, rand_shape.reshape(self.docrime_buffer[0].shape))
 
             # Send our new pertubation to the WFC
             self.write_stream("wfc", correction)
@@ -1908,21 +2023,62 @@ class Loop(Component):
             self.write_stream("wfc", correction)
         return
 
+    def start_closed_loop_docrime(self):
+        """
+        Start measuring the interaction matrix while the loop runs.
+
+        Clears any earlier measurement. From then on every correction carries a
+        random perturbation of up to +/-``poke_amp`` per mode, within
+        ``absolute_limits``, and each signal frame is correlated with the
+        perturbation sent ``delay`` frames earlier (0: the round trip measured
+        by :meth:`check_round_trip`). Call :meth:`solve_docrime` once enough
+        frames have passed, and :meth:`stop_closed_loop_docrime` to end it.
+        """
+
+        if self.poke_amp <= 0:
+            raise ValueError("poke_amp must be positive for closed-loop DOCRIME")
+        self.cl_docrime = False
+        self.docrime_buffer = np.zeros(
+            (1 + self._docrime_lag(), self.num_modes, 1), dtype=self.wfc_dtype
+        )
+        self.docrime_cross = np.zeros((self.signal_size, self.num_modes), dtype=np.float64)
+        self.docrime_auto = np.zeros((self.num_modes, self.num_modes), dtype=np.float64)
+        self.num_iters_dc = 0
+        self.cl_docrime = True
+
+    def stop_closed_loop_docrime(self):
+        """Stop perturbing the corrections. The measurement is kept for :meth:`solve_docrime`."""
+
+        self.cl_docrime = False
+
     def solve_docrime(self):
+        """
+        Solve the closed-loop DOCRIME measurement for the interaction matrix.
+
+        The result is kept on ``cl_dcim`` and returned; the loop keeps using
+        its current matrices. With an ``im_file`` configured it is also saved
+        next to it, as ``<im_file>_CL_docrime``, for :meth:`load_im`.
+        """
 
         component_logger = getattr(self, "logger", logger)
         try:
+            if self.num_iters_dc < 1:
+                raise RuntimeError(
+                    "No closed-loop DOCRIME frames recorded; call start_closed_loop_docrime() "
+                    "and run the loop first"
+                )
             self.cl_dcim = (self.docrime_cross / self.num_iters_dc) @ np.linalg.inv(
                 self.docrime_auto / self.num_iters_dc
             )
-            tmp_file_path = get_tmp_filepath(self.im_file, unique_str="CL_docrime")
-            component_logger.info("Saving DOCRIME matrix to %s", tmp_file_path)
-            np.save(tmp_file_path, self.cl_dcim)
+            if self.im_file:
+                tmp_file_path = get_tmp_filepath(self.im_file, unique_str="CL_docrime")
+                component_logger.info("Saving DOCRIME matrix to %s", tmp_file_path)
+                save_calibration(tmp_file_path, self.cl_dcim, "interaction_matrix")
         except Exception:
             component_logger.exception("Failed to solve DOCRIME interaction matrix")
             raise
 
-        return
+        return self.cl_dcim
 
     def plot_im(self):
         """Plot the interaction matrix. Returns the figure (not shown)."""

@@ -720,7 +720,11 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=1,
             ),
             ConfigFieldDescriptor(
-                "delay", "int", "Artificial delay in frames.", default=0, minimum=0
+                "delay",
+                "int",
+                "Command-to-signal lag for 'docrime', in frames (0 uses the measured round trip).",
+                default=0,
+                minimum=0,
             ),
             ConfigFieldDescriptor(
                 "im_method",
@@ -819,7 +823,10 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=0,
             ),
             ConfigFieldDescriptor(
-                "gpu_device", "str | None", "Optional GPU device identifier.", default=None
+                "gpu_device",
+                "str | None",
+                "Ignored with a warning: the integrators run on the CPU.",
+                default=None,
             ),
         ),
         worker_functions=(
@@ -958,7 +965,10 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=0,
             ),
             ConfigFieldDescriptor(
-                "gpu_device", "str | None", "Optional GPU device identifier.", default=None
+                "gpu_device",
+                "str | None",
+                "Ignored with a warning: correctors run on the CPU.",
+                default=None,
             ),
         ),
         worker_functions=("send_to_hardware",),

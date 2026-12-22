@@ -8,7 +8,7 @@ import pytest
 from scipy.special import erf
 
 from pyrtc import slopes_process as sp
-from testsupport import bare_component
+from testsupport import bare_component, frame_producer, private_stream
 from pyrtc.config_schema import read_system_config, validate_system_config
 from pyrtc.utils import ConfigValidationError
 
@@ -302,6 +302,20 @@ def test_correlation_clamps_shifts_beyond_search_window():
     assert abs(out[1, 0]) < 0.05
 
 
+@pytest.mark.parametrize("centroider", ["cog", "wcog", "correlation"])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_sub_apertures_before_the_image_edge_read_zero(centroider, axis):
+    """A negative offset used to wrap around to the other side of the image."""
+    image = np.random.default_rng(0).uniform(1.0, 100.0, (48, 48)).astype(np.float32)
+    proc = _shwfs_process({"centroider": centroider})
+    setattr(proc, f"offset_{axis}", -3)
+    proc.set_reference_image(np.roll(image, 1, axis=(0, 1)))
+    slopes = proc._compute_slopes_shwfs(image).reshape(2, 4, 4)
+    outside = slopes[:, :, 0] if axis == "x" else slopes[:, 0]
+    assert np.all(outside == 0.0)
+    assert np.all(slopes[:, 1:, 1:] != 0.0)
+
+
 def test_wcog_gain_correction_values():
     assert sp.wcog_gain_correction(4.0, 0.0) == 1.0
     assert sp.wcog_gain_correction(4.0, 4.0) == pytest.approx(2.0)
@@ -424,9 +438,14 @@ def test_correlation_centroider_reference_lifecycle(tmp_path, known_shifts, capl
     assert "no reference image" in caplog.text
 
     reference = _spot_image(N_REG, INT_N, np.zeros_like(known_shifts))
-    frames = iter([reference, reference])
-    proc.read_image = lambda block=True: next(frames)
-    proc.take_reference_image(count=2)
+    wfs = private_stream("wfs", reference.shape, np.float32)
+    proc.register_input_stream("wfs", wfs)
+    wfs.write(np.full(reference.shape, 1e6, dtype=np.float32))  # an old frame is not used
+    with pytest.raises(TimeoutError, match="0 of 2"):
+        proc.take_reference_image(count=2, timeout=0.05)
+    assert proc.reference_image is None
+    with frame_producer(wfs, [reference.astype(np.float32)]):
+        proc.take_reference_image(count=2)
     np.testing.assert_allclose(_signal(proc, image), _truth(known_shifts), atol=0.05)
 
     path = tmp_path / "shwfs_reference.npy"

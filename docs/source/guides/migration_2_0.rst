@@ -128,7 +128,8 @@ quick:
 - SHWFS reference image: ``take_reference_image()``, then
   ``save_reference_image()``.
 - Reference slopes: ``take_ref_slopes()``, then ``save_ref_slopes()``.
-- Valid sub-aperture mask: build it again and ``save_valid_sub_aps()``.
+- Valid sub-aperture mask: ``take_valid_sub_aps()``, then
+  ``save_valid_sub_aps()``.
 - Interaction matrix: ``compute_im()``, then ``save_im()``.
 
 Other things to check

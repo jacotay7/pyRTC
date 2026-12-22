@@ -11,6 +11,7 @@ Streams get a per-test prefix so this can run next to other system tests.
 
 import importlib.util
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -36,6 +37,34 @@ def _load_example(name: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _expose_after_commands(system):
+    """Make each WFS frame wait until the DM has applied the last command.
+
+    The simulator runs freely. On a loaded machine it can take several frames
+    before the DM thread gets to a calibration poke, more than the round trip
+    measured before, and that column of the IM is then wrong.
+    """
+    dm, context = system["dm"], system["sim"].context
+    commands = dm._stream_object("wfc")
+    applied = threading.Condition()
+    done = [commands.count]
+    send, capture = dm.send_to_hardware, context.capture_wfs
+
+    def send_to_hardware():
+        send()
+        with applied:
+            done[0] = dm._consumed_counts["wfc"]
+            applied.notify_all()
+
+    def capture_wfs():
+        count = commands.count
+        with applied:
+            applied.wait_for(lambda: done[0] >= count, timeout=1.0)
+        return capture()
+
+    dm.send_to_hardware, context.capture_wfs = send_to_hardware, capture_wfs
 
 
 def _mean_signal_rms(loop, samples: int = 10) -> float:
@@ -66,6 +95,7 @@ def test_specula_loop_converges_after_calibration(example, tmp_path, monkeypatch
     clear_shms(streams)
     system = module.build_system(config, specula_param_file=param_file)
     try:
+        _expose_after_commands(system)
         module.start_system(system)
         module.prepare_loop(system)
         loop = system["loop"]
@@ -145,6 +175,7 @@ def test_specula_loop_corrects_turbulence(example, tmp_path, monkeypatch):
     clear_shms(streams)
     system = module.build_system(config, specula_param_file=param_file)
     try:
+        _expose_after_commands(system)
         module.start_system(system)
         module.prepare_loop(system)
         loop = system["loop"]

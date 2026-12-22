@@ -170,6 +170,28 @@ def private_synthetic_config(workdir, *, prefix=None, include_psf=True):
 
 
 @contextlib.contextmanager
+def frame_producer(stream, images):
+    """Write ``images`` round-robin to ``stream`` from a background thread."""
+
+    stop = threading.Event()
+
+    def run():
+        i = 0
+        while not stop.is_set():
+            stream.write(images[i % len(images)])
+            i += 1
+            time.sleep(2e-4)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+
+@contextlib.contextmanager
 def publishing_chain(
     names, *, step_seconds=1e-3, stamp_frame_ids=True, downstream_start_seconds=0.0
 ):

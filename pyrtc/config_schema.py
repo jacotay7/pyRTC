@@ -25,6 +25,7 @@ from pyrtc.slopes_process import SlopesProcess
 from pyrtc.utils import (
     ConfigValidationError,
     read_yaml_file,
+    shwfs_geometry,
     validate_loop_config,
     validate_wfc_config,
     validate_wfs_config,
@@ -696,7 +697,7 @@ def _validate_cross_component_consistency(conf: Mapping[str, Any]) -> None:
             raise ConfigValidationError(
                 f"slopes: 'sub_ap_spacing' must be >= 1, got {subap_spacing}"
             )
-        num_regions = min(image_width, image_height) // subap_spacing
+        _, num_regions = shwfs_geometry((image_height, image_width), subap_spacing)
         if num_regions < 1:
             raise ConfigValidationError(
                 "slopes: SHWFS geometry yields zero sub-apertures; adjust wfs dimensions or sub_ap_spacing"

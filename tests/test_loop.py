@@ -21,8 +21,6 @@ def test_loop_helper_functions(monkeypatch):
     assert out is correction
 
     assert np.array_equal(loop_mod.comp_correction(cm, slopes), slopes)
-    upd = loop_mod.update_correction(np.array([1.0, 1.0], dtype=np.float32), cm, slopes)
-    assert np.array_equal(upd, np.array([0.0, -1.0], dtype=np.float32))
     f_im = np.array([[1.0, 0.0], [2.0, 1.0]], dtype=np.float32)
     pol = loop_mod.pseudo_open_loop_slopes(slopes, f_im, old)
     np.testing.assert_allclose(pol, slopes - f_im @ old)
@@ -125,9 +123,6 @@ def test_loop_methods_without_full_init(tmp_path):
     loop.gain = 0.3
     assert np.allclose(loop.g_cm, 0.3 * loop.cm)
 
-    loop.set_peturb_amp(0.3)
-    assert np.isclose(loop.perturb_amp, 0.3)
-
     loop.im_file = str(tmp_path / "im.npy")
     loop.save_im()
     loop.im = np.zeros_like(loop.im)
@@ -213,6 +208,64 @@ def test_standard_integrator_uses_nonblocking_wfc_read():
     assert "correction" in sent
 
 
+@pytest.mark.parametrize("clear", [("flatten",), ("start",), ("flatten", "start")])
+def test_flatten_and_start_clear_the_pid_state(clear):
+    """An old integral must not push the corrector after a flatten or a restart."""
+    signal, wfc = private_stream("signal", (2,), "f4"), private_stream("wfc", (2,), "f4")
+    signal.write(np.zeros(2, dtype=np.float32))
+    wfc.write(np.zeros(2, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "p_gain": 0.2,
+            "i_gain": 0.1,
+            "d_gain": 0.3,
+        }
+    )
+    try:
+        loop.im = np.eye(2, dtype=np.float32)
+        loop.compute_cm()
+        loop.start()
+        held = _iterate(loop, "pid_integrator", [1.0, -1.0], frames=20)
+        assert np.any(loop.integral != 0)
+        loop.start()  # already running: must not disturb the loop
+        assert np.any(loop.integral != 0)
+        loop.stop()
+        for method in clear:
+            getattr(loop, method)()
+        start = np.zeros(2) if "flatten" in clear else held
+        after = _iterate(loop, "pid_integrator", [0.0, 0.0], frames=5)
+        assert np.allclose(after, start)
+    finally:
+        loop.close()
+
+
+def test_flatten_and_start_forget_the_sent_commands():
+    """``predictive_integrator`` must not subtract a command from before the flatten."""
+    signal, wfc = private_stream("signal", (2,), "f4"), private_stream("wfc", (2,), "f4")
+    signal.write(np.zeros(2, dtype=np.float32))
+    wfc.write(np.zeros(2, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.5,
+        }
+    )
+    try:
+        loop.im = np.eye(2, dtype=np.float32)
+        loop.compute_cm()
+        _iterate(loop, "predictive_integrator", [1.0, 1.0], frames=5)
+        loop.flatten()
+        _iterate(loop, "predictive_integrator", [1.0, 1.0])
+        assert np.allclose(loop.recorded_pol()[-1], 1.0)  # signal minus a flat corrector
+    finally:
+        loop.close()
+
+
 def test_loop_compute_cm_zero_matrix_without_failure():
     loop = bare_component(loop_mod.Loop)
     loop.num_modes = 3
@@ -230,6 +283,71 @@ def test_loop_compute_cm_zero_matrix_without_failure():
 
     assert np.allclose(loop.cm, 0.0)
     assert loop.last_singular_values.size == 3
+
+
+def _blind_im(kind, num_signals=20, num_modes=6):
+    im = np.random.default_rng(0).normal(size=(num_signals, num_modes))
+    if kind == "duplicate":
+        im[:, 5] = im[:, 4]
+    else:  # piston on a zonal basis: pushing every actuator gives no signal
+        im -= im.mean(axis=1, keepdims=True)
+    return im.astype(np.float32)
+
+
+@pytest.mark.parametrize("method", ["svd", "tikhonov"])
+@pytest.mark.parametrize("kind", ["duplicate", "piston"])
+def test_control_matrix_ignores_modes_the_sensor_does_not_see(kind, method, caplog):
+    loop = _streamed_loop(num_modes=6)
+    loop.num_dropped_modes = 0
+    loop.conditioning = None
+    loop.im = _blind_im(kind)
+    loop.cm = np.zeros((6, 20), dtype=np.float32)
+    try:
+        loop.compute_cm(method=method, conditioning=None, tikhonov_reg=0.0)
+        expected = np.linalg.pinv(loop.im.astype(np.float64), rcond=1e-5)
+        assert np.allclose(loop.cm, expected, atol=1e-5)
+        assert int(np.count_nonzero(~loop.last_retained_singular_mask)) == 1
+        assert "left 1 of 6 singular values out" in caplog.text
+    finally:
+        loop.close()
+
+
+def test_loop_stays_bounded_with_an_unseen_mode():
+    """Closed loop on a piston-blind sensor with noise: piston must not run away."""
+    true_im = _blind_im("piston")
+    signal, wfc = private_stream("signal", (20,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(20, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "gain": 0.3,
+            "functions": [],
+        }
+    )
+    rng = np.random.default_rng(1)
+    aberration = np.array([0.5, -0.3, 0.1, 0.2, -0.4, 0.3])
+    try:
+        loop.im = true_im
+        loop.compute_cm()
+        for _ in range(200):
+            residual = true_im @ (aberration + wfc.read()) + rng.normal(0, 1e-3, 20)
+            signal.write(residual.astype(np.float32))
+            loop.standard_integrator()
+        seen = aberration - aberration.mean()
+        assert np.allclose(wfc.read(), -seen, atol=0.01)
+    finally:
+        loop.close()
+
+
+def test_a_poorly_conditioned_but_seen_mode_is_kept(caplog):
+    u, _, vt = np.linalg.svd(np.random.default_rng(0).normal(size=(2000, 50)), full_matrices=False)
+    loop = bare_component(loop_mod.Loop)
+    loop.cm = np.zeros((50, 2000), dtype=np.float32)
+    im = ((u * np.geomspace(1.0, 1e-4, 50)) @ vt).astype(np.float32)
+    _, _, retained = loop._compute_inverse_from_svd(im, "svd", None, 0.0)
+    assert retained.all() and "rank deficient" not in caplog.text
 
 
 def test_conditioning_suggestion_tracks_knee():
@@ -497,6 +615,58 @@ def test_compute_im_dispatches_hadamard_and_rejects_unknown_methods(monkeypatch)
         loop.compute_im()
 
 
+def _lagged_docrime(lag, **conf):
+    """Calibrate with DOCRIME on a lock-step sensor that shows a command ``lag`` frames later."""
+    true_im = _true_im()
+    signal, wfc = private_stream("signal", (12,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(12, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "im_method": "docrime",
+            "num_iters_im": 1500,
+            "poke_amp": 0.1,
+            **conf,
+        }
+    )
+    commands = [np.zeros(6, dtype=np.float32)] * lag
+    read_stream = loop.read_stream
+
+    def read_next_frame(name, **kwargs):
+        if name == "signal":
+            commands.append(wfc.read().copy())
+            signal.write(true_im @ commands[-lag])
+        return read_stream(name, **kwargs)
+
+    loop.read_stream = read_next_frame
+    try:
+        loop.compute_im()
+        return np.linalg.norm(loop.im - true_im) / np.linalg.norm(true_im)
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("lag", [1, 3])
+def test_docrime_uses_the_measured_round_trip_by_default(lag, caplog):
+    assert _lagged_docrime(lag) < 1e-3
+    assert "DOCRIME" not in caplog.text
+
+
+def test_docrime_warns_when_the_configured_delay_is_not_the_round_trip(caplog):
+    assert _lagged_docrime(2, delay=2) < 1e-3
+    assert "DOCRIME" not in caplog.text
+    assert _lagged_docrime(2, delay=1) > 0.5
+    assert "configured delay=1 frame(s), but the measured round trip is 2" in caplog.text
+
+
+def test_docrime_without_a_round_trip_check_assumes_one_frame(caplog):
+    assert _lagged_docrime(1, im_round_trip_check=False) < 1e-3
+    assert "assuming a lag of 1 frame" in caplog.text
+
+
 def _watchdog_loop(action="hold", timeout=0.05):
     signal = private_stream("wd_signal", (4,), "float32")
     signal.write(np.ones(4, dtype=np.float32))
@@ -545,6 +715,58 @@ def test_watchdog_flags_a_stale_signal_and_applies_its_action(action, running, f
         signal.close()
 
 
+@pytest.mark.parametrize("worker", ["leaky_integrator", "standard_integrator_pol"])
+def test_closed_loop_docrime_measures_the_im_within_the_limits(worker, tmp_path):
+    true_im = _true_im()
+    signal, wfc = private_stream("signal", (12,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(12, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.3,
+            "poke_amp": 0.1,
+            "delay": 1,
+            "absolute_limits": [-0.55, 0.55],
+            "im_file": "",
+        }
+    )
+    aberration = np.array([0.5, -0.5, 0.2, 0.0, 0.1, 0.0], dtype=np.float32)
+    largest = 0.0
+    try:
+        loop.im = 1.2 * true_im  # a slightly wrong calibration still closes the loop
+        loop.compute_cm()
+        with pytest.raises(RuntimeError, match="start_closed_loop_docrime"):
+            loop.solve_docrime()
+        loop.start_closed_loop_docrime()
+        for _ in range(3000):
+            signal.write(true_im @ (aberration + wfc.read()))
+            getattr(loop, worker)()
+            largest = max(largest, float(np.abs(wfc.read()).max()))
+        assert loop.num_iters_dc == 3000
+        assert largest <= 0.55 + 1e-6
+
+        assert loop.solve_docrime() is loop.cl_dcim  # no im_file: nothing is written
+        error = np.linalg.norm(loop.cl_dcim - true_im) / np.linalg.norm(true_im)
+        assert error < 0.1
+
+        loop.im_file = str(tmp_path / "im.npy")
+        loop.solve_docrime()
+        loop.load_im(str(tmp_path / "im_CL_docrime.npy"))
+        np.testing.assert_allclose(loop.im, loop.cl_dcim, rtol=1e-6)
+
+        loop.stop_closed_loop_docrime()
+        signal.write(true_im @ (aberration + wfc.read()))
+        getattr(loop, worker)()
+        assert loop.num_iters_dc == 3000
+        loop.start_closed_loop_docrime()  # starts over
+        assert loop.num_iters_dc == 0 and not loop.docrime_cross.any()
+    finally:
+        loop.close()
+
+
 def test_watchdog_disabled_blocks_as_before():
     loop, signal = _watchdog_loop(timeout=None)
     try:
@@ -585,6 +807,44 @@ def test_watchdog_config_is_validated(conf, match):
         )
     assert loop_mod.Loop._validate_watchdog(0, "OPEN") == (None, "open")
     assert loop_mod.Loop._validate_watchdog(None, "hold") == (None, "hold")
+
+
+@pytest.mark.parametrize("backed_by_gpu", [False, True])
+def test_loop_ignores_gpu_device_and_refuses_a_gpu_wfc(monkeypatch, caplog, backed_by_gpu):
+    """The integrators are numba kernels; torch tensors made them fail on every frame."""
+    signal, wfc = private_stream("signal", (4,), "f4"), private_stream("wfc", (2,), "f4")
+    signal.write(np.zeros(4, dtype=np.float32))
+    wfc.write(np.zeros(2, dtype=np.float32))
+    # As on a host with CUDA, where the requested device is kept.
+    monkeypatch.setattr("pyrtc.component.normalize_gpu_device", lambda device, *_: device)
+    requested = []
+    real_open = loop_mod.open_stream
+
+    def open_stream(name, gpu_device=None, **kwargs):
+        requested.append(gpu_device)
+        handle = real_open(name, **kwargs)
+        if name == wfc.name:
+            handle.gpu_enabled = backed_by_gpu
+        return handle
+
+    monkeypatch.setattr(loop_mod, "open_stream", open_stream)
+    conf = {
+        "input_streams": {"signal": signal.name},
+        "output_streams": {"wfc": wfc.name},
+        "functions": [],
+        "gpu_device": "cuda:0",
+    }
+    if backed_by_gpu:
+        with pytest.raises(ValueError, match="GPU-backed"):
+            loop_mod.Loop(conf)
+        return
+    loop = loop_mod.Loop(conf)
+    try:
+        assert loop.gpu_device is None
+        assert requested == [None, None]
+        assert "ignoring gpu_device=cuda:0" in caplog.text
+    finally:
+        loop.close()
 
 
 def _regularized_cm(seed=0):
@@ -664,8 +924,8 @@ def test_pid_integrator_pol_matches_numpy_reference(im_dtype):
         slopes = rng.normal(size=num_signals).astype(np.float32)
         signal.write(slopes)
         sent = {}
-        loop.pid_integrator = lambda slopes, correction: sent.update(
-            slopes=slopes, correction=correction
+        loop.pid_integrator = lambda slopes, correction, pol: sent.update(
+            slopes=slopes, correction=correction, pol=pol
         )
 
         loop.pid_integrator_pol()
@@ -676,8 +936,67 @@ def test_pid_integrator_pol_matches_numpy_reference(im_dtype):
         assert sent["slopes"].dtype == np.float32
         np.testing.assert_allclose(sent["slopes"], expected, rtol=1e-4, atol=1e-4)
         np.testing.assert_array_equal(sent["correction"], command)
+        assert sent["pol"] is True
     finally:
         loop.close()
+
+
+def _run_static_disturbance(worker, frames=400, **conf):
+    """Close the loop on a fixed aberration; return ``(corrections, aberration)``."""
+    im = np.random.default_rng(5).normal(size=(12, 6)).astype(np.float32)
+    signal, wfc = private_stream("signal", (12,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(12, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.3,
+            "p_gain": 0.3,
+            "num_dropped_modes": 1,
+            **conf,
+        }
+    )
+    aberration = np.array([1.0, -0.5, 0.2, 0.0, 0.8, 0.0], dtype=np.float32)
+    corrections = []
+    try:
+        loop.im = im
+        loop.compute_cm()
+        for _ in range(frames):
+            signal.write(im @ (aberration + wfc.read()))
+            getattr(loop, worker)()
+            corrections.append(wfc.read().copy())
+    finally:
+        loop.close()
+    return np.array(corrections), aberration
+
+
+@pytest.mark.parametrize(
+    ("worker", "conf"),
+    [
+        ("standard_integrator", {}),
+        ("leaky_integrator", {}),
+        ("standard_integrator_pol", {}),
+        ("predictive_integrator", {}),
+        ("pid_integrator", {}),
+        ("pid_integrator", {"i_gain": 0.02, "d_gain": 0.05}),
+        ("pid_integrator_pol", {}),
+        ("pid_integrator_pol", {"leaky_gain": 0.01}),
+        ("pid_integrator_pol", {"i_gain": 0.02, "d_gain": 0.05}),
+    ],
+)
+def test_every_integrator_removes_a_static_aberration(worker, conf):
+    corrections, aberration = _run_static_disturbance(worker, **conf)
+    assert np.allclose(corrections[-1], -aberration, atol=1e-3)
+    assert np.abs(corrections).max() < 2.0  # and never ran away on the way there
+
+
+def test_pid_integrator_pol_with_equal_leak_and_gain_is_unchanged():
+    """``leaky_gain == p_gain`` was the one stable setting; its commands must not move."""
+    corrections, aberration = _run_static_disturbance("pid_integrator_pol", 30, leaky_gain=0.3)
+    expected = -aberration * (1 - 0.7 ** np.arange(1, 31))[:, None]
+    assert np.allclose(corrections, expected, atol=1e-5)
 
 
 def _streamed_loop(num_modes=3):
@@ -740,6 +1059,45 @@ def test_absolute_limits_stop_integrator_windup():
     assert frames_to_leave_limit([-np.inf, np.inf]) == 197
 
 
+def _pid_loop(num_modes, **gains):
+    loop = _streamed_loop(num_modes)
+    loop.p_gain, loop.i_gain, loop.d_gain = 0.0, 0.0, 0.0
+    loop.control_limits = [-1.0, 1.0]
+    loop.integral_limits = [-np.inf, np.inf]
+    loop.derivative_filter = 1.0
+    loop.integral = 0
+    loop.previous_wf_error = np.zeros(num_modes, dtype=np.float32)
+    loop.previous_derivative = np.zeros(num_modes, dtype=np.float32)
+    loop.control_output = np.zeros(num_modes, dtype=np.float32)
+    for name, value in gains.items():
+        setattr(loop, name, value)
+    return loop
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_pid_integral_unwinds_when_the_error_reverses(sign):
+    loop = _pid_loop(1, i_gain=1.0)
+    try:
+        _iterate(loop, "pid_integrator", [0.6 * sign], frames=10)
+        assert np.allclose(loop.integral, 1.2 * sign)  # stopped once the output saturated
+        assert np.allclose(loop.control_output, sign)
+        _iterate(loop, "pid_integrator", [-0.6 * sign])
+        assert np.allclose(loop.integral, 0.6 * sign, atol=1e-6)
+        _iterate(loop, "pid_integrator", [-0.6 * sign], frames=2)
+        assert np.allclose(loop.control_output, -0.6 * sign, atol=1e-6)
+    finally:
+        loop.close()
+
+
+def test_pid_saturation_does_not_stop_other_modes():
+    loop = _pid_loop(2, p_gain=1.0, i_gain=0.1)
+    try:
+        _iterate(loop, "pid_integrator", [5.0, 0.1], frames=6)
+        assert np.allclose(loop.integral, [5.0, 0.6])
+    finally:
+        loop.close()
+
+
 def test_absolute_limits_default_is_unlimited_and_free():
     loop = _streamed_loop()
     assert loop.absolute_limits == (-np.inf, np.inf)
@@ -748,6 +1106,79 @@ def test_absolute_limits_default_is_unlimited_and_free():
     assert loop._limit_correction(correction) is correction
     loop.absolute_limits = [-np.inf, np.inf]
     assert loop._correction_limits is None
+
+
+@pytest.mark.parametrize(
+    "worker",
+    [
+        "standard_integrator",
+        "leaky_integrator",
+        "standard_integrator_pol",
+        "pid_integrator",
+        "predictive_integrator",
+    ],
+)
+def test_integrators_run_with_a_single_mode(worker):
+    signal, wfc = private_stream("signal", (4,), "f4"), private_stream("wfc", (1,), "f4")
+    signal.write(np.zeros(4, dtype=np.float32))
+    wfc.write(np.zeros(1, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.3,
+            "p_gain": 0.3,
+        }
+    )
+    im = np.array([[1.0], [2.0], [0.0], [-1.0]], dtype=np.float32)
+    try:
+        loop.im = im
+        loop.compute_cm()
+        for _ in range(60):
+            signal.write(im @ (0.5 + wfc.read()))
+            getattr(loop, worker)()
+        assert np.allclose(wfc.read(), [-0.5], atol=1e-3)
+    finally:
+        loop.close()
+
+
+def test_compute_cm_rejects_bad_settings_without_changing_the_loop():
+    signal, wfc = private_stream("signal", (8,), "f4"), private_stream("wfc", (4,), "f4")
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+        }
+    )
+    try:
+        loop.im = _true_im(8, 4)
+        loop.compute_cm(num_dropped_modes=1)
+        cm = loop.cm.copy()
+        for bad, match in (
+            ({"num_dropped_modes": -2}, "num_dropped_modes"),
+            ({"num_dropped_modes": 4}, "num_dropped_modes"),
+            ({"method": "tikhonov", "tikhonov_reg": -1.0}, "tikhonov_reg"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                loop.compute_cm(**bad)
+            assert (loop.num_dropped_modes, loop.num_active_modes) == (1, 3)
+            assert loop.cm_method == "svd" and loop.tikhonov_reg == 0.0
+            assert np.array_equal(loop.cm, cm)
+    finally:
+        loop.close()
+
+
+def test_conditioning_suggestion_leaves_out_dropped_modes():
+    loop = bare_component(loop_mod.Loop)
+    im = np.random.default_rng(0).normal(size=(20, 8)) * np.array([1, 1, 1, 1, 1, 1, 1e-4, 1e-5])
+    loop.im = im
+    loop.num_active_modes = 6
+    expected = np.linalg.svd(im[:, :6], compute_uv=False)
+    assert np.allclose(loop.get_singular_values(), expected)
+    suggestion = loop.suggest_conditioning_number()
+    assert suggestion is None or suggestion < 100
 
 
 def test_absolute_limits_accept_scalars_arrays_and_reject_bad_input():
@@ -782,3 +1213,47 @@ def test_pol_and_predictive_integrators_clip_to_absolute_limits():
     sent = _iterate(loop, "predictive_integrator", [1.0, -1.0, 0.1], frames=5)
     assert np.all(np.abs(sent) <= 0.25 + 1e-7)
     assert np.allclose(sent[:2], [-0.25, 0.25])
+
+
+@pytest.mark.parametrize(
+    "worker",
+    [
+        "standard_integrator",
+        "leaky_integrator",
+        "standard_integrator_pol",
+        "pid_integrator",
+        "pid_integrator_pol",
+        "predictive_integrator",
+    ],
+)
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_nonfinite_signal_frame_is_skipped(worker, bad):
+    """One bad slope must not poison the integrator state for good."""
+    signal, wfc = private_stream("signal", (3,), "f4"), private_stream("wfc", (3,), "f4")
+    signal.write(np.zeros(3, dtype=np.float32))
+    wfc.write(np.zeros(3, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "gain": 0.5,
+            "functions": [],
+        }
+    )
+    try:
+        loop.im = np.eye(3, dtype=np.float32)
+        loop.compute_cm()
+        before = _iterate(loop, worker, [0.1, 0.1, 0.1])
+        assert np.any(before != 0)
+
+        held = _iterate(loop, worker, [0.1, bad, 0.1])
+        assert np.array_equal(held, before)
+        status = loop.safety_status()
+        assert status["nonfinite_frames"] == 1 and "non-finite" in status["alerts"][0]
+
+        after = _iterate(loop, worker, [0.1, 0.1, 0.1])
+        assert np.all(np.isfinite(after)) and not np.array_equal(after, before)
+        status = loop.safety_status()
+        assert status["nonfinite_frames"] == 1 and status["alerts"] == []
+    finally:
+        loop.close()

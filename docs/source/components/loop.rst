@@ -66,7 +66,8 @@ The loop class supports several control-related concepts that matter operational
 - `gain` and `leaky_gain` for integrator behavior
 - `num_dropped_modes` for excluding poorly behaved modes
 - interaction-matrix and control-matrix workflows
-- optional GPU-assisted paths when PyTorch is available
+- GPU matrix products for custom integrators when PyTorch is available (the
+  built-in integrators run on the CPU and ignore ``gpu_device``)
 - delay and limit settings for controller tuning
 
 In production use, the loop is usually one of the last components you tune after stream shapes, calibration files, and hardware-facing behavior are already stable.
@@ -92,7 +93,10 @@ Interaction-Matrix Calibration
 - ``hadamard``: all modes are poked at once with ``+/-poke_amp`` Hadamard
   patterns and the IM is demultiplexed. For the same number of frames, white
   sensor noise in the IM drops by about ``sqrt(num_modes)``.
-- ``docrime``: random-perturbation calibration.
+- ``docrime``: random-perturbation calibration. Each signal frame is correlated
+  with the command sent ``delay`` frames earlier. By default (``delay: 0``) that
+  lag is the round trip ``check_round_trip()`` measured. If you set it, it must
+  match the pipeline: at a wrong lag the IM is noise.
 
 After each poke, ``im_settle_frames`` frames (default 1) are discarded before
 ``num_iters_im`` frames are averaged, so frames exposed while the corrector was
@@ -109,6 +113,23 @@ round trip never completes within ``im_timeout`` seconds (default 30), a
 ``TimeoutError`` explains why, e.g. a ``poke_amp`` too small to measure. Call
 ``check_round_trip()`` yourself before other steps that need the live
 pipeline, such as taking reference slopes.
+
+Closed-Loop DOCRIME
+~~~~~~~~~~~~~~~~~~~
+
+The IM can also be measured while the loop runs, from small random
+perturbations (up to ``poke_amp`` per mode) added to its corrections:
+
+.. code-block:: python
+
+  loop.start_closed_loop_docrime()   # the loop must be running
+  ...                                # let it run for a few thousand frames
+  loop.stop_closed_loop_docrime()
+  im = loop.solve_docrime()
+
+The perturbed corrections stay within ``absolute_limits``. ``solve_docrime``
+does not change the IM the loop uses. With an ``im_file`` configured it saves
+the result as ``<im_file>_CL_docrime``, which ``load_im`` reads.
 
 Safety Watchdog
 ---------------
@@ -130,6 +151,12 @@ producer is still alive (stalled) or has exited, and applies
     watchdog_timeout: 0.5   # seconds; null or 0 disables the watchdog
     watchdog_action: open
 
+A ``signal`` frame holding a NaN or infinity is skipped: the correction is
+held until the next finite frame. Without this, one such frame would leave
+every later correction NaN, because the integrators start from the last one.
+Skipped frames are counted as ``nonfinite_frames`` in ``safety_status()`` and
+raise an alert while they last.
+
 ``loop.safety_status()`` reports ``input_stale``, ``producer_alive``, the
 number of stale episodes, and human-readable ``alerts``. The manager includes
 it as ``safety`` in each component's status (soft and hard RTC), and the
@@ -141,7 +168,10 @@ Modal Gains
 Each controlled mode ``i`` runs with the gain
 ``gain * modal_gains[i] / optical_gains[i]`` (``loop.effective_gains``). The
 per-mode factors are folded into the control matrix, so they cost nothing per
-frame, and every integrator uses them. ``modal_gains`` and ``optical_gains``
+frame. The standard and leaky integrators use them, with and without pseudo
+open-loop slopes. ``pid_integrator``, ``pid_integrator_pol`` and
+``predictive_integrator`` do not: their gains are the same for every mode.
+``modal_gains`` and ``optical_gains``
 default to 1. Set them in the config (a list with ``num_modes`` values or a
 ``.npy`` file) or at run time with ``set_modal_gains`` and
 ``set_optical_gains``. ``optical_gains`` compensates a WFS's reduced
@@ -228,7 +258,8 @@ Built-in predictors (:mod:`pyrtc.predictive`):
 - ``ar_kalman``: modal LQG. It fits an AR(2) model per mode (least squares,
   corrected for the measurement noise estimated from the spectrum's floor)
   and predicts with a steady-state Kalman filter. It suits vibrations and
-  other resonant disturbances.
+  other resonant disturbances. The static part of each mode is tracked as a
+  running mean over ``mean_frames`` (default 1000) and corrected in full.
 - ``least_squares``: a per-mode linear prediction filter over the last
   ``order`` POL samples (default 8), fitted by ridge regression.
 

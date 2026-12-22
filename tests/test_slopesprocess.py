@@ -9,14 +9,14 @@ import numpy as np
 import pytest
 
 from pyrtc.streams import clear_shms
-from testsupport import private_stream
+from testsupport import frame_producer, private_stream
 
 from testsupport import bare_component
 
 slopes_mod = importlib.import_module("pyrtc.slopes_process")
 
 
-def test_slope_algorithms_numpy_numba():
+def test_pywfs_slope_algorithm_numba():
     img = np.arange(16, dtype=np.float32).reshape(4, 4)
     p1 = np.zeros_like(img, dtype=bool)
     p2 = np.zeros_like(img, dtype=bool)
@@ -31,7 +31,7 @@ def test_slope_algorithms_numpy_numba():
     slopes = np.zeros(2 * n, dtype=np.float32)
     ref = np.zeros_like(slopes)
 
-    out = slopes_mod.compute_slopes_pywfs_optim_numpy(
+    out = slopes_mod.compute_slopes_pywfs_optim_numba(
         image=img.ravel(),
         p1_mask=p1.ravel(),
         p2_mask=p2.ravel(),
@@ -47,7 +47,10 @@ def test_slope_algorithms_numpy_numba():
         slopes=slopes,
         ref_slopes=ref,
     )
-    assert out.shape == (2 * n,)
+    p1v, p2v, p3v, p4v = (img[p].astype(np.float64) for p in (p1, p2, p3, p4))
+    expected = np.concatenate([p1v + p2v - p3v - p4v, p1v - p2v + p3v - p4v])
+    expected /= np.mean(p1v + p2v + p3v + p4v)
+    np.testing.assert_allclose(out, expected, rtol=1e-5)
 
 
 def test_pywfs_slope_algorithms_return_zero_on_dark_frame():
@@ -63,23 +66,6 @@ def test_pywfs_slope_algorithms_return_zero_on_dark_frame():
 
     n = int(np.sum(p1))
     ref = np.ones(2 * n, dtype=np.float32)
-
-    numpy_out = slopes_mod.compute_slopes_pywfs_optim_numpy(
-        image=img.ravel(),
-        p1_mask=p1.ravel(),
-        p2_mask=p2.ravel(),
-        p3_mask=p3.ravel(),
-        p4_mask=p4.ravel(),
-        p1=np.zeros(n, dtype=np.float32),
-        p2=np.zeros(n, dtype=np.float32),
-        p3=np.zeros(n, dtype=np.float32),
-        p4=np.zeros(n, dtype=np.float32),
-        tmp1=np.zeros(n, dtype=np.float32),
-        tmp2=np.zeros(n, dtype=np.float32),
-        num_pixels_in_pupils=n,
-        slopes=np.zeros(2 * n, dtype=np.float32),
-        ref_slopes=ref,
-    )
 
     numba_out = slopes_mod.compute_slopes_pywfs_optim_numba(
         image=img.ravel(),
@@ -98,9 +84,7 @@ def test_pywfs_slope_algorithms_return_zero_on_dark_frame():
         ref_slopes=ref,
     )
 
-    assert np.all(np.isfinite(numpy_out))
     assert np.all(np.isfinite(numba_out))
-    assert np.all(numpy_out == 0.0)
     assert np.all(numba_out == 0.0)
 
 
@@ -544,28 +528,6 @@ def _publish_and_read(proc, wfs, image, timeout=10.0):
         after = publication.count
 
 
-@contextlib.contextmanager
-def _frame_producer(wfs, images):
-    """Write ``images`` round-robin to ``wfs`` from a background thread."""
-
-    stop = threading.Event()
-
-    def run():
-        i = 0
-        while not stop.is_set():
-            wfs.write(images[i % len(images)])
-            i += 1
-            time.sleep(2e-4)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join(timeout=5)
-
-
 def _wait_for_new_signals(proc, count, timeout=10.0):
     """Wait until ``proc`` has published ``count`` more signal frames."""
 
@@ -608,7 +570,7 @@ def _check_set_pupils_live(gpu_device):
 
         # Resize (and later shrink) the pupils while frames keep arriving.
         for radius in (14, 7):
-            with _frame_producer(wfs, images):
+            with frame_producer(wfs, images):
                 time.sleep(0.05)
                 proc.set_pupils(list(LIVE_LOCS), radius)
                 time.sleep(0.05)
@@ -642,7 +604,7 @@ def _check_take_ref_slopes_live(gpu_device):
             assert isinstance(proc.signal.read(), torch.Tensor)
         proc.set_ref_slopes(np.full(proc.ref_slopes.shape, 0.5, dtype=np.float32))
         proc.ref_slope_count = 5
-        with _frame_producer(wfs, [image]):
+        with frame_producer(wfs, [image]):
             # take_ref_slopes averages the next signal frames; wait until the
             # worker is past the setup image, or its last signal from that
             # image can land in the average (seen on a loaded CI runner).
@@ -766,6 +728,46 @@ def test_pupil_location_parsing():
         slopes_mod.parse_pupil_location("1,2,3")
 
 
+@pytest.mark.parametrize("spacing", [7.6, 8.0, 8.4, 8.5])
+def test_shwfs_geometry_is_the_same_in_config_streams_and_component(spacing, tmp_path):
+    """A fractional spacing is rounded once, by every place that counts sub-apertures."""
+    from pyrtc.config_schema import (
+        ConfigValidationError,
+        read_system_config,
+        validate_system_config,
+    )
+    from pyrtc.streams import expected_output_shm_specs_for_config
+    from testsupport import private_synthetic_config
+
+    path, _ = private_synthetic_config(tmp_path)
+    config = read_system_config(path, validate=False)
+    config["wfs"].update(width=76, height=76)
+    config["slopes"]["sub_ap_spacing"] = spacing
+    config["slopes"]["functions"] = []
+    planned = expected_output_shm_specs_for_config(config)
+    names = config["slopes"]["output_streams"]
+
+    wfs = private_stream("wfs", (76, 76), np.int32)
+    proc = slopes_mod.SlopesProcess({**config["slopes"], "input_streams": {"wfs": wfs.name}})
+    try:
+        assert proc.num_regions == 9
+        shapes = {"signal": (162,), "signal_2d": (18, 9)}
+        assert proc.signal_shape == shapes["signal"]
+        assert proc.signal_2d_shape == shapes["signal_2d"]
+        for role in ("signal", "signal_2d"):
+            assert planned[names[role]]["shape"] == shapes[role]
+        config["streams"] = {
+            role: {"shape": list(shapes[role])} for role in ("signal", "signal_2d")
+        }
+        validate_system_config(config)
+        config["streams"]["signal"]["shape"] = [2 * 10**2]
+        with pytest.raises(ConfigValidationError, match="streams.signal"):
+            validate_system_config(config)
+    finally:
+        proc.close()
+        clear_shms(list(names.values()))
+
+
 def test_shwfs_grid_uses_the_shorter_image_side():
     """A non-square SHWFS image gets as many sub-apertures as its shorter side holds."""
 
@@ -790,3 +792,109 @@ def test_shwfs_grid_uses_the_shorter_image_side():
     finally:
         proc.close()
         clear_shms(list(outputs.values()))
+
+
+@contextlib.contextmanager
+def _live_shwfs(**conf):
+    wfs = private_stream("wfs", (32, 32), np.int32)
+    suffix = uuid.uuid4().hex[:8]
+    outputs = {"signal": f"sig_{suffix}", "signal_2d": f"sig2d_{suffix}"}
+    proc = slopes_mod.SlopesProcess(
+        {
+            "type": "SHWFS",
+            "signal_type": "slopes",
+            "sub_ap_spacing": 8,
+            "sub_ap_offset_x": 0,
+            "sub_ap_offset_y": 0,
+            "functions": ["compute_signal"],
+            "input_streams": {"wfs": wfs.name},
+            "output_streams": outputs,
+            **conf,
+        }
+    )
+    try:
+        yield proc, wfs
+    finally:
+        proc.close()
+        clear_shms(list(outputs.values()))
+
+
+def test_changing_the_valid_sub_apertures_on_a_running_shwfs(caplog):
+    """A mask with another count used to make every following frame fail."""
+    image = np.random.default_rng(2).integers(0, 500, (32, 32)).astype(np.int32)
+    with _live_shwfs() as (proc, wfs):
+        proc.start()
+        mask = proc.valid_sub_aps.copy()
+        mask[[0, 4], 0] = False  # both slopes of sub-aperture (0, 0)
+        with frame_producer(wfs, [image]):
+            _wait_for_new_signals(proc, 2)
+            proc.read()  # a consumed count from the old stream must not matter
+            proc.set_valid_sub_aps(mask)
+            _wait_for_new_signals(proc, 2)
+            assert proc.read(block=False).shape == proc.signal_shape == (30,)
+            assert proc.signal_size == 30
+            assert proc.read().shape == (30,)
+            signal_2d = proc.read_stream("signal_2d", block=False)
+            assert signal_2d[0, 0] == 0.0 and np.any(signal_2d)
+        assert "signal length changes from 32 to 30" in caplog.text
+
+        caplog.clear()
+        moved = np.roll(mask, 1, axis=1)  # same count: the stream stays
+        handle = proc.signal
+        proc.set_valid_sub_aps(moved)
+        assert proc.signal is handle
+        assert "new interaction matrix" in caplog.text
+
+        for bad, match in (
+            (np.ones((4, 4)), "geometry needs"),
+            (np.zeros_like(mask), "no valid sub-aperture"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                proc.set_valid_sub_aps(bad)
+            assert np.array_equal(proc.valid_sub_aps, moved)
+
+
+def test_failed_reference_slopes_keep_the_old_reference():
+    image = np.random.default_rng(2).integers(0, 500, (32, 32)).astype(np.int32)
+    with _live_shwfs(ref_slope_count=3) as (proc, wfs):
+        old = np.full(proc.ref_slopes.shape, 0.5, dtype=np.float32)
+        proc.set_ref_slopes(old)
+        with pytest.raises(TimeoutError, match=r"signal.*\(0 of 3 received\)"):
+            proc.take_ref_slopes(timeout=0.05)  # nothing is running
+        assert np.array_equal(proc.ref_slopes, old)
+
+        proc.start()
+        with frame_producer(wfs, [image]):
+            _wait_for_new_signals(proc, 2)
+            proc.take_ref_slopes(timeout=5.0)
+        assert not np.array_equal(proc.ref_slopes, old)
+
+
+def test_take_valid_sub_aps_keeps_the_illuminated_sub_apertures(tmp_path):
+    flux = np.array([[0, 60, 60, 0], [40, 100, 100, 60], [60, 100, 100, 60], [0, 60, 60, 4]])
+    image = np.kron(flux, np.ones((8, 8))).astype(np.int32) + 2  # 2: background
+    path = tmp_path / "valid.npy"
+    with _live_shwfs(ref_slope_count=2, contrast=1.0, image_noise=2.0) as (proc, wfs):
+        with pytest.raises(TimeoutError, match="0 of 2"):
+            proc.take_valid_sub_aps(timeout=0.05)
+        with frame_producer(wfs, [image]):
+            mask = proc.take_valid_sub_aps()
+            assert np.array_equal(mask, np.concatenate([flux >= 50] * 2))
+            assert np.array_equal(proc.valid_sub_aps, mask)
+            assert proc.signal.shape == (int(mask.sum()),)
+            lower = proc.take_valid_sub_aps(flux_fraction=0.35, count=1)
+            assert np.array_equal(lower, np.concatenate([flux >= 40] * 2))
+            proc.offset_x = 4  # the last column no longer fits on the image
+            assert not proc.take_valid_sub_aps(flux_fraction=0.01)[:, -1].any()
+            proc.offset_x = 0
+            for bad in (0, 1.5):
+                with pytest.raises(ValueError, match="flux_fraction"):
+                    proc.take_valid_sub_aps(flux_fraction=bad)
+        with frame_producer(wfs, [np.zeros_like(image)]):
+            time.sleep(0.01)
+            with pytest.raises(ValueError, match="No sub-aperture has flux"):
+                proc.take_valid_sub_aps()
+        proc.set_valid_sub_aps(mask)
+        proc.save_valid_sub_aps(str(path))
+    with _live_shwfs(valid_sub_aps_file=str(path)) as (proc, _):
+        assert np.array_equal(proc.valid_sub_aps, mask)

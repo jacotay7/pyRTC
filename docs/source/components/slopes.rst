@@ -227,7 +227,10 @@ reference slopes:
   slopes.save_reference_image()   # to reference_image_file
   slopes.take_ref_slopes()
 
-It can also be loaded at start-up from ``reference_image_file`` or set with
+Both wait up to ``timeout`` seconds (default 30) for each frame, then raise
+``TimeoutError``. If taking reference slopes fails, the old ones stay in use.
+
+The reference image can also be loaded at start-up from ``reference_image_file`` or set with
 ``set_reference_image(image)``. Templates and reference positions are derived
 lazily and rebuilt when the threshold or search radius changes. Until a
 reference exists the ``correlation`` centroider publishes zero slopes and logs a
@@ -275,6 +278,22 @@ The CoG and WCoG sums are vectorized (numba ``fastmath`` reassociation):
 slopes from integer frames, such as the ``int32`` ``wfs`` stream, are exact,
 and slopes from float frames can differ from a strictly sequential sum in the
 last bits.
+
+Valid SHWFS sub-apertures
+-------------------------
+
+By default every sub-aperture is used, also those outside the pupil. Measure
+the illuminated ones on dark-subtracted frames, before building the loop and
+taking the interaction matrix:
+
+.. code-block:: python
+
+  mask = slopes.take_valid_sub_aps(flux_fraction=0.5)
+  slopes.save_valid_sub_aps()     # to valid_sub_aps_file, loaded at start-up
+
+A sub-aperture is kept when its flux above the threshold is at least
+``flux_fraction`` of the brightest one's. The mask changes the length of
+``signal``. A loop that already runs must be built and calibrated again.
 
 PYWFS on the GPU
 ----------------
