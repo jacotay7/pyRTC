@@ -192,6 +192,7 @@ def test_validate_system_config_accepts_manager_supervision_fields(tmp_path):
         "health_check_interval": 0.5,
         "heartbeat_timeout": 3.0,
         "rpc_timeout": 0.2,
+        "launch_timeout": 30.0,
         "log_dir": str(tmp_path),
         "log_file": str(tmp_path / "manager.log"),
         "component_files": {"loop": "../../pyrtc/loop.py"},

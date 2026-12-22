@@ -452,7 +452,7 @@ def _validate_manager_config(conf: Any, *, system_conf: Mapping[str, Any]) -> No
                     f"manager.component_restart_policies: policy for '{section_name}' must be one of {sorted(ALLOWED_RESTART_POLICIES)}"
                 )
 
-    for key in ("health_check_interval", "heartbeat_timeout", "rpc_timeout"):
+    for key in ("health_check_interval", "heartbeat_timeout", "rpc_timeout", "launch_timeout"):
         _validate_optional_numeric(conf, key, component, minimum=1e-6)
 
     if "component_modes" in conf:

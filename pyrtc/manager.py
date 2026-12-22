@@ -7,7 +7,9 @@ import dataclasses
 from dataclasses import dataclass
 import inspect
 import os
+import signal
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
@@ -24,7 +26,7 @@ from pyrtc.logging_utils import (
     configure_logging_from_args,
     get_logger,
 )
-from pyrtc.rpc import Listener, HardwareLauncher
+from pyrtc.rpc import DEFAULT_LAUNCH_TIMEOUT, Listener, HardwareLauncher
 from pyrtc.streams import reconcile_expected_output_shms
 from pyrtc.utils import set_from_config, set_affinity_and_priority
 
@@ -86,6 +88,10 @@ def launch_component(component, conf_key, start=True):
     )
 
     obj = None
+    if threading.current_thread() is threading.main_thread():
+        # The launcher terminates a child that stopped answering; exit through
+        # the ``finally`` below so the device is still released.
+        signal.signal(signal.SIGTERM, lambda *_args: sys.exit(128 + signal.SIGTERM))
     try:
         obj = component(conf=conf)
         if start:
@@ -428,6 +434,7 @@ class HardComponentRuntime(BaseComponentRuntime):
         restart_policy="never",
         heartbeat_timeout=5.0,
         rpc_timeout=0.25,
+        launch_timeout=DEFAULT_LAUNCH_TIMEOUT,
         log_dir: str | None = None,
         log_file: str | None = None,
         launcher_cls=HardwareLauncher,
@@ -443,6 +450,7 @@ class HardComponentRuntime(BaseComponentRuntime):
         self.config_path = config_path
         self.port = port
         self.rpc_timeout = float(rpc_timeout)
+        self.launch_timeout = float(launch_timeout)
         self.log_dir = log_dir
         self.configured_log_file = log_file
         self.launcher_cls = launcher_cls
@@ -458,11 +466,15 @@ class HardComponentRuntime(BaseComponentRuntime):
                 self.launcher = self.launcher_cls(
                     self.script_path, self.config_path, self.port, timeout=self.rpc_timeout
                 )
+                self.launcher.launch_timeout = self.launch_timeout
                 _apply_runtime_logging_environment(
                     log_dir=self.log_dir, log_file=self.configured_log_file
                 )
                 self.launcher.launch()
-            self.launcher.run("start")
+            # Starting may open a device, so it gets the launch timeout.
+            if self.launcher.run("start", timeout=self.launch_timeout) == -1:
+                error = getattr(self.launcher, "last_error", None)
+                raise RuntimeError(f"{self.section_name}: start failed in the child: {error}")
             self.pid = _launcher_pid(self.launcher)
             self.log_file = _resolve_hard_runtime_log_file(
                 self.section_name,
@@ -473,7 +485,20 @@ class HardComponentRuntime(BaseComponentRuntime):
             self._set_running()
         except Exception as exc:
             self._record_problem(str(exc), state="failed")
+            self._discard_launcher()
             raise
+
+    def _discard_launcher(self) -> None:
+        """Drop the launcher and end its child process, if any is left."""
+
+        launcher, self.launcher = self.launcher, None
+        if launcher is not None and hasattr(launcher, "close"):
+            try:
+                launcher.close(force=True)
+            except Exception:
+                logger.warning(
+                    "Failed to end the child process of %s", self.section_name, exc_info=True
+                )
 
     def build(self) -> None:
         self._set_built()
@@ -497,24 +522,16 @@ class HardComponentRuntime(BaseComponentRuntime):
         self._set_built()
 
     def close(self) -> None:
-        """Shut the child process down; kill it if the RPC shutdown fails.
+        """Shut the child process down.
 
-        Stopping a hard-RTC component already ends its process (the child
-        closes its component before exiting), so this is :meth:`stop` plus a
-        forced cleanup when the child does not answer.
+        Stopping a hard-RTC component already ends its process: the child
+        closes its component and exits, and the launcher terminates it if it
+        does not answer.
         """
-        launcher = self.launcher
         try:
             self.stop()
         except Exception:
-            self.launcher = None
-            if launcher is not None and hasattr(launcher, "close"):
-                try:
-                    launcher.close(force=True)
-                except Exception:
-                    logger.debug(
-                        "Failed to force-close launcher for %s", self.section_name, exc_info=True
-                    )
+            self._discard_launcher()
             raise
         finally:
             self.desired_running = False
@@ -527,7 +544,7 @@ class HardComponentRuntime(BaseComponentRuntime):
             return self.state
 
         if self.launcher is None:
-            if self.desired_running:
+            if self.state != "failed":  # keep the error of a failed start
                 self._record_problem("launcher not initialized", state="failed")
             return self.state
 
@@ -568,15 +585,7 @@ class HardComponentRuntime(BaseComponentRuntime):
         self.restart_count += 1
         if reason:
             self.last_error = str(reason)
-        launcher = self.launcher
-        self.launcher = None
-        if launcher is not None and hasattr(launcher, "close"):
-            try:
-                launcher.close(force=True)
-            except Exception:
-                logger.debug(
-                    "Failed to close dead launcher for %s", self.section_name, exc_info=True
-                )
+        self._discard_launcher()
         self.start()
 
 
@@ -900,6 +909,10 @@ class RTCManager:
         manager_conf = self.config.get("manager", {})
         return float(manager_conf.get("rpc_timeout", 0.25))
 
+    def _resolve_launch_timeout(self) -> float:
+        manager_conf = self.config.get("manager", {})
+        return float(manager_conf.get("launch_timeout", DEFAULT_LAUNCH_TIMEOUT))
+
     def _manager_log_dir(self) -> str | None:
         value = self.config.get("manager", {}).get("log_dir")
         return None if value is None else str(value)
@@ -954,6 +967,7 @@ class RTCManager:
                     restart_policy=restart_policy,
                     heartbeat_timeout=heartbeat_timeout,
                     rpc_timeout=rpc_timeout,
+                    launch_timeout=self._resolve_launch_timeout(),
                     log_dir=manager_log_dir,
                     log_file=manager_log_file,
                     launcher_cls=self.launcher_cls,
