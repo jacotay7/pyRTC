@@ -76,6 +76,8 @@ In this mode ``manager.get_component(name)`` returns a ``HardwareLauncher`` that
 
 Each request is bounded by ``manager.rpc_timeout`` (0.25 s by default), so give calls that take longer their own ``timeout``. The child handles one request at a time: a call that timed out keeps running there, and further requests time out until it ends. Arguments and results travel as JSON; NumPy arrays become lists, and setting an array property restores its dtype.
 
+Starting a component waits for its child process, up to ``manager.launch_timeout`` (120 s), and raises if the child exits first. Stopping it waits until the child has closed its component and exited; a child that does not answer is terminated, then killed. A port set under ``manager.ports`` must be free: the child does not move to another one.
+
 A failed request returns ``-1``, logs a warning and sets ``last_error``. In scripts, ``loop.raise_errors = True`` makes it raise ``pyrtc.rpc.RpcError`` instead.
 
 Component Lifecycle

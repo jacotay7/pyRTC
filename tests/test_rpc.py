@@ -10,7 +10,7 @@ import pytest
 
 import pyrtc.rpc as rpc
 from pyrtc.logging_utils import configure_logging
-from pyrtc.manager import _find_free_port
+from pyrtc.manager import HardComponentRuntime, _find_free_port
 from pyrtc.rpc import Listener, PROTOCOL_VERSION, _coerce_property_value, HardwareLauncher
 
 
@@ -39,7 +39,7 @@ class _Hardware:
         return np.eye(2, dtype=np.float32)
 
     def opaque(self):
-        return object()
+        return _FakeProcess()
 
     def _private_helper(self):
         self.calls.append("private")
@@ -642,34 +642,167 @@ def test_coerce_property_value_rejects_lossy_values(current, incoming):
         _coerce_property_value(current, incoming)
 
 
-def test_child_that_prints_a_lot_does_not_block(tmp_path):
-    script = tmp_path / "chatty.py"
-    script.write_text(
-        "import sys\n"
-        "from pyrtc.rpc import Listener\n"
-        "class H:\n"
-        "    name = 'chatty'\n"
-        "    def spam(self):\n"
-        "        print('x' * 300_000, flush=True)\n"
-        "        return 'done'\n"
-        "    def close(self):\n"
-        "        pass\n"
-        "listener = Listener(H(), int(sys.argv[4]))\n"
-        "while listener.running:\n"
-        "    listener.listen()\n",
-        encoding="utf-8",
-    )
-    launcher = HardwareLauncher(str(script), "unused.yaml", _find_free_port(), timeout=5.0)
+CHILD_SCRIPT = """
+import sys, time
+from pyrtc.rpc import Listener
+
+class Child:
+    name = "child"
+    running = True
+
+    def start(self):
+        if MODE == "bad_start":
+            raise RuntimeError("no camera")
+
+    def spam(self):
+        print("x" * 300_000, flush=True)
+        return "done"
+
+    def hang(self):
+        time.sleep(60)
+
+    def close(self):
+        if MODE == "hang_on_close":
+            time.sleep(60)
+
+MODE = {mode!r}
+if MODE == "dies":
+    sys.exit(3)
+listener = Listener(Child(), int(sys.argv[4]))
+while listener.running:
+    listener.listen()
+"""
+
+
+@pytest.fixture
+def child_launcher(tmp_path):
+    """Build launchers for small real children; none may outlive the test."""
+    processes = []
+    real_popen = rpc.Popen
+
+    def recording_popen(*args, **kwargs):
+        processes.append(real_popen(*args, **kwargs))
+        return processes[-1]
+
+    def build(mode="ok", port=None, **kwargs):
+        script = tmp_path / f"{mode}.py"
+        script.write_text(CHILD_SCRIPT.format(mode=mode), encoding="utf-8")
+        return HardwareLauncher(str(script), "unused.yaml", port or _find_free_port(), **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rpc, "Popen", recording_popen)
+        yield build, processes
+    leaked = [process for process in processes if process.poll() is None]
+    for process in leaked:
+        process.kill()
+        process.wait(10.0)
+    assert not leaked
+
+
+def test_child_that_prints_a_lot_does_not_block(child_launcher):
+    build, _processes = child_launcher
+    launcher = build(timeout=5.0)
     launcher.launch()
-    process = launcher.process
     try:
         assert launcher.run("spam") == "done"
-        launcher.shutdown()
-        process.wait(10.0)
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(10.0)
+        launcher.shutdown()
+
+
+def test_launch_raises_when_the_child_dies(child_launcher):
+    build, _processes = child_launcher
+    with pytest.raises(RuntimeError, match="exited with code 3"):
+        build("dies").launch()
+
+
+def test_launch_gives_up_after_launch_timeout(child_launcher, monkeypatch):
+    build, processes = child_launcher
+    launcher = build()
+    launcher.launch_timeout = 0.2
+    monkeypatch.setattr(launcher, "port", _find_free_port())  # nobody answers there
+    with pytest.raises(TimeoutError, match="did not accept a connection"):
+        launcher.launch()
+    assert processes[0].poll() is not None
+
+
+def test_busy_port_is_an_error_not_another_process(child_launcher):
+    """The launcher must not adopt whoever already listens on the port."""
+    build, _processes = child_launcher
+    first = build()
+    first.launch()
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        port = other.getsockname()[1]
+        # Closes each connection, as an unrelated server might.
+        thread = threading.Thread(target=lambda: other.accept()[0].close(), daemon=True)
+        thread.start()
+        second = build(port=port)
+        try:
+            with pytest.raises(RuntimeError, match="exited with code"):
+                second.launch()
+        finally:
+            first.shutdown()
+        assert second.running is False
+        thread.join(5.0)
+
+
+def test_listener_refuses_a_peer_without_the_token(child_launcher):
+    build, _processes = child_launcher
+    launcher = build()
+    connect = launcher._connect
+
+    def intrude_first(token):
+        deadline = time.monotonic() + 20.0
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", launcher.port), timeout=5.0) as sock:
+                    rpc._socket_send_json(sock, {"type": "get", "property": "running"})
+                    assert rpc._JsonReader().read(sock)["status"] == "BAD"
+                break
+            except ConnectionRefusedError:
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+        connect(token)
+
+    launcher._connect = intrude_first
+    launcher.launch()
+    try:
+        assert launcher.get_property("running") is True
+    finally:
+        launcher.shutdown()
+
+
+def test_shutdown_waits_for_the_child_to_exit(child_launcher):
+    build, processes = child_launcher
+    launcher = build()
+    launcher.launch()
+    assert launcher.shutdown() == 1
+    assert processes[0].poll() == 0
+
+
+@pytest.mark.parametrize("mode", ["hang_on_close", "ok"])
+def test_shutdown_ends_a_child_that_does_not_answer(child_launcher, monkeypatch, mode):
+    monkeypatch.setattr(rpc, "SHUTDOWN_TIMEOUT", 0.2)
+    build, processes = child_launcher
+    launcher = build(mode, timeout=5.0)
+    launcher.launch()
+    if mode == "ok":  # busy with a long call instead
+        assert launcher.run("hang", timeout=0.1) == -1
+    assert launcher.shutdown() == -1
+    assert processes[0].poll() is not None
+
+
+def test_hard_runtime_reports_a_failed_start(child_launcher):
+    build, processes = child_launcher
+    script = build("bad_start").hardware_file
+    runtime = HardComponentRuntime("wfs", _Child, script, "unused.yaml", _find_free_port())
+    with pytest.raises(RuntimeError, match="no camera"):
+        runtime.start()
+    assert runtime.state == "failed"
+    assert processes[0].poll() is not None
+    assert runtime.refresh_health() == "failed"
+    assert "no camera" in runtime.error
 
 
 def test_hardware_launcher_write_and_read():
@@ -705,30 +838,19 @@ def test_hardware_launcher_inherits_logging_env(monkeypatch, tmp_path):
 
     captured = {}
 
-    class _DummyProcess:
-        pass
-
-    class _DummySocket:
-        def settimeout(self, timeout):
-            pass
-
-        def connect(self, address):
-            captured["address"] = address
-
     def _fake_popen(command, stdin=None, env=None):
         captured["command"] = command
         captured["env"] = env
-        return _DummyProcess()
+        return _FakeProcess()
 
     monkeypatch.setattr(rpc, "Popen", _fake_popen)
-    monkeypatch.setattr(rpc.socket, "socket", lambda *args, **kwargs: _DummySocket())
-    monkeypatch.setattr(rpc.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(HardwareLauncher, "_connect", lambda self, token: None)
 
     launcher = HardwareLauncher("child.py", "config.yaml", 4567, timeout=1.5)
     launcher.launch()
 
     assert captured["command"][0] == os.sys.executable
-    assert captured["address"] == ("127.0.0.1", 4567)
+    assert captured["command"][-1] == "4567"
     assert captured["env"]["PYRTC_LOG_LEVEL"] == "DEBUG"
     # Hard-RTC children default to single-threaded numeric libraries...
     assert captured["env"]["OPENBLAS_NUM_THREADS"] == "1"
@@ -738,21 +860,13 @@ def test_hardware_launcher_inherits_logging_env(monkeypatch, tmp_path):
 def test_hardware_launcher_keeps_user_thread_settings(monkeypatch):
     captured = {}
 
-    class _DummySocket:
-        def settimeout(self, timeout):
-            pass
-
-        def connect(self, address):
-            pass
-
     def _fake_popen(command, stdin=None, env=None):
         captured["env"] = env
-        return object()
+        return _FakeProcess()
 
     monkeypatch.setenv("OMP_NUM_THREADS", "4")
     monkeypatch.setattr(rpc, "Popen", _fake_popen)
-    monkeypatch.setattr(rpc.socket, "socket", lambda *args, **kwargs: _DummySocket())
-    monkeypatch.setattr(rpc.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(HardwareLauncher, "_connect", lambda self, token: None)
 
     HardwareLauncher("child.py", "config.yaml", 4568, timeout=1.0).launch()
 

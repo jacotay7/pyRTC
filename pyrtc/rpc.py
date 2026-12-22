@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import socket
 import sys
 import threading
 import time
 from pathlib import Path
 
-from subprocess import DEVNULL, Popen
+from subprocess import DEVNULL, Popen, TimeoutExpired
 
 import numpy as np
 
@@ -28,6 +29,18 @@ logger = get_logger(__name__)
 # Version of the launcher/listener message envelope. Bump when the message
 # format changes incompatibly; both sides reject mismatched versions.
 PROTOCOL_VERSION = 2
+
+# The launcher gives its child a random token in this variable. The first
+# message on a connection must carry it, so each side knows its peer.
+PYRTC_RPC_TOKEN_ENV = "PYRTC_RPC_TOKEN"
+
+# Seconds to wait for a child to: come up (constructors may compile kernels or
+# connect to a device), answer the first message, close its component and
+# exit, and exit after SIGTERM.
+DEFAULT_LAUNCH_TIMEOUT = 120.0
+HELLO_TIMEOUT = 5.0
+SHUTDOWN_TIMEOUT = 10.0
+TERMINATE_TIMEOUT = 5.0
 
 
 class RpcError(RuntimeError):
@@ -196,6 +209,9 @@ class HardwareLauncher:
     A failed request returns ``-1``, logs a warning and sets
     :attr:`last_error`. Set :attr:`raise_errors` to ``True`` to get an
     :class:`RpcError` instead, since a property may also hold ``-1``.
+
+    :meth:`launch` raises when the child exits during start-up or is not
+    ready within :attr:`launch_timeout` seconds.
     """
 
     def __init__(self, hardware_file, config_file, port, timeout=None, raise_errors=False) -> None:
@@ -208,6 +224,7 @@ class HardwareLauncher:
         self.host = "127.0.0.1"  # localhost
         self.port = port
         self.timeout = timeout
+        self.launch_timeout = DEFAULT_LAUNCH_TIMEOUT
         self.last_launch_time = None
         self.last_contact_time = None
         self.last_error = None
@@ -254,43 +271,83 @@ class HardwareLauncher:
                     child_env["PYTHONPATH"] = f"{pythonpath_root}{os.pathsep}{existing_pythonpath}"
                 else:
                     child_env["PYTHONPATH"] = pythonpath_root
+            token = secrets.token_hex(16)
+            child_env[PYRTC_RPC_TOKEN_ENV] = token
             # stdout is inherited, not piped: nobody reads a pipe, and a child
             # that filled it (SDK banners, prints) would block for good.
             self.process = Popen(self.command, stdin=DEVNULL, env=child_env)
-            self.running = True
             self.last_launch_time = time.time()
             self.last_error = None
-
-            self._reader = _JsonReader()
-            # Create a socket object
-            self.process_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            logger.info("Waiting for process at %s:%s", self.host, self.port)
-            connected = False
-            rest_time = 2
-            while not connected:
-                time.sleep(rest_time)
-                try:
-                    # Connect to the server
-                    self.process_socket.connect((self.host, self.port))
-                    connected = True
-                except Exception as e:
-                    logger.warning("Connection failed: %s", e)
-                    logger.info("Retrying in %s seconds", rest_time)
-
+            try:
+                self._connect(token)
+            except BaseException:
+                self._end_process()
+                raise
+            self.running = True
             logger.info("Connected to child process socket")
             self.last_contact_time = time.time()
 
         return
 
+    def _connect(self, token: str) -> None:
+        """Connect to the child, or raise if it exits or takes too long.
+
+        The child proves its identity by accepting ``token``, which only it
+        was given: another process may be listening on the port.
+        """
+
+        logger.info("Waiting for process at %s:%s", self.host, self.port)
+        deadline = time.monotonic() + self.launch_timeout
+        hello = {"type": "hello", "token": token, "protocol": PROTOCOL_VERSION}
+        while True:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            reader = _JsonReader()
+            try:
+                sock.settimeout(HELLO_TIMEOUT)
+                sock.connect((self.host, self.port))
+                _socket_send_json(sock, hello)
+                reply = reader.read(sock)
+                if isinstance(reply, dict) and reply.get("status") == "OK":
+                    self.process_socket = sock
+                    self._reader = reader
+                    return
+                logger.debug("%s:%s is not our child: %s", self.host, self.port, reply)
+            except (OSError, ValueError) as exc:
+                logger.debug("Child is not ready: %s", exc)
+            sock.close()
+            exit_code = self.process.poll()
+            if exit_code is not None:
+                raise RuntimeError(
+                    f"{self.hardware_file} exited with code {exit_code} during start-up; "
+                    "its log output says why"
+                )
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"{self.hardware_file} did not accept a connection on port {self.port} "
+                    f"within {self.launch_timeout:g} s"
+                )
+            time.sleep(0.05)
+
     def shutdown(self):
+        """Ask the child to close its component and exit, and wait until it has.
+
+        A child that does not answer or does not exit is terminated, then
+        killed, so none is left holding its device.
+        """
+
         message = {"type": "shutdown", "protocol": PROTOCOL_VERSION}
+        result = -1
         try:
-            return self._request(message)
+            if self.busy:
+                logger.warning("%s is still busy with a request", self.hardware_file)
+            else:
+                result = self._request(message, timeout=SHUTDOWN_TIMEOUT)
         except RpcError as exc:
             logger.warning("RPC %s", exc)
-            return -1
         finally:
-            self.close(force=False)
+            self._close_socket()
+            self._end_process(grace=SHUTDOWN_TIMEOUT if result != -1 else 0.0)
+        return result
 
     def get_property(self, property):
         message = {"type": "get", "property": property, "protocol": PROTOCOL_VERSION}
@@ -409,34 +466,50 @@ class HardwareLauncher:
         return self._reader.read(self.process_socket)
 
     def close(self, *, force: bool = False) -> None:
-        self.running = False
-        if self.process_socket is not None:
-            try:
-                # Wakes a request blocked on the socket in another thread.
-                self.process_socket.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                self.process_socket.close()
-            except Exception:
-                logger.debug(
-                    "Failed to close process socket for %s", self.hardware_file, exc_info=True
-                )
-            self.process_socket = None
+        """Drop the connection; with ``force``, end the child process as well."""
 
-        if self.process is None:
-            return
-
-        if force and self.process.poll() is None:
-            try:
-                self.process.terminate()
-                self.process.wait(timeout=1.0)
-            except Exception:
-                try:
-                    self.process.kill()
-                except Exception:
-                    logger.debug("Failed to kill process for %s", self.hardware_file, exc_info=True)
+        self._close_socket()
+        if force:
+            self._end_process()
         self.process = None
+
+    def _close_socket(self) -> None:
+        self.running = False
+        if self.process_socket is None:
+            return
+        try:
+            # Wakes a request blocked on the socket in another thread.
+            self.process_socket.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            self.process_socket.close()
+        except Exception:
+            logger.debug("Failed to close process socket for %s", self.hardware_file, exc_info=True)
+        self.process_socket = None
+
+    def _end_process(self, *, grace: float = 0.0) -> None:
+        """Wait up to ``grace`` seconds for the child to exit, then make it."""
+
+        process, self.process = self.process, None
+        if process is None or process.poll() is not None:
+            return
+        if grace > 0:
+            try:
+                process.wait(timeout=grace)
+                return
+            except TimeoutExpired:
+                pass
+        logger.warning("Terminating child process %s (pid %s)", self.hardware_file, process.pid)
+        # launch_component turns SIGTERM into a normal exit, which closes the
+        # component; the wait gives it time for that.
+        process.terminate()
+        try:
+            process.wait(timeout=TERMINATE_TIMEOUT)
+        except TimeoutExpired:
+            logger.warning("Killing child process %s (pid %s)", self.hardware_file, process.pid)
+            process.kill()
+            process.wait(timeout=TERMINATE_TIMEOUT)
 
     def health_check(self, *, timeout=None) -> dict:
         if not self.is_process_alive():
@@ -495,9 +568,10 @@ class Listener:
     narrow JSON RPC surface for property access, method calls, and clean
     shutdown.
 
-    Trust model: the socket is bound to ``127.0.0.1`` only and there is no
-    authentication, so any process on the same host that can reach the port
-    can issue requests. To limit what such a caller can do, ``get``, ``set``
+    Trust model: the socket is bound to ``127.0.0.1`` only and serves one
+    connection. A child started by :class:`HardwareLauncher` accepts only the
+    launcher, which holds a random token; a script started by hand has no
+    token and accepts the first process that connects. To limit what such a caller can do, ``get``, ``set``
     and ``run`` only accept public attribute names: names starting with ``_``
     (private and dunder attributes) are rejected with a ``BAD`` reply, ``run``
     only calls callables, and ``set`` refuses to overwrite methods. Do not
@@ -510,17 +584,45 @@ class Listener:
         self.host = "127.0.0.1"  # localhost
         self.port = port
 
+        # Not inherited by processes the component starts.
+        token = os.environ.pop(PYRTC_RPC_TOKEN_ENV, None)
         server_socket = bind_socket(self.host, self.port)
         server_socket.listen()
         logger.info("%s: awaiting RTC connection", hardware.name)
         # Connect to the RTC process that spawned you
-        self.RTCsocket, self.RTCaddress = server_socket.accept()
+        self._reader = _JsonReader()
+        while True:
+            self.RTCsocket, self.RTCaddress = server_socket.accept()
+            if token is None or self._accept_hello(token):
+                break
+            self.RTCsocket.close()
+        server_socket.close()
 
         self.OKMessage = {"status": "OK", "protocol": PROTOCOL_VERSION}
         self.BadMessage = {"status": "BAD", "protocol": PROTOCOL_VERSION}
-        self._reader = _JsonReader()
 
         return
+
+    def _accept_hello(self, token: str) -> bool:
+        """Whether the new connection's first message carries ``token``."""
+
+        self._reader = _JsonReader()
+        try:
+            self.RTCsocket.settimeout(HELLO_TIMEOUT)
+            hello = self.read()
+            accepted = isinstance(hello, dict) and secrets.compare_digest(
+                str(hello.get("token", "")), token
+            )
+            reply = {"status": "OK" if accepted else "BAD", "protocol": PROTOCOL_VERSION}
+            if not accepted:
+                reply["error"] = "this listener belongs to another launcher"
+            self.write(reply)
+            self.RTCsocket.settimeout(None)
+        except (OSError, ValueError):
+            accepted = False
+        if not accepted:
+            logger.warning("Refused a connection from %s", self.RTCaddress)
+        return accepted
 
     def _bad(self, error: str) -> dict:
         message = dict(self.BadMessage)

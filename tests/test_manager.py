@@ -1,5 +1,7 @@
 import copy
+import signal
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -266,6 +268,26 @@ def test_status_reports_component_safety(private_system):
     assert loop_safety["alerts"] == []
     assert "saturated_actuators" in components["wfc"]["safety"]
     assert components["wfs"]["safety"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGTERM to handle")
+def test_terminated_hard_component_still_closes(private_system):
+    """SIGTERM ends a child through its ``close()``, so the device is released."""
+    config_path, _names = private_system
+    manager = RTCManager.from_config_file(config_path, mode="hard")
+    manager._build_runtimes()
+    runtime = manager.runtimes["wfc"]
+    runtime.start()
+    process = runtime.launcher.process
+    try:
+        assert runtime.launcher.get_property("flat") == [0.0] * 97
+        process.terminate()
+        assert process.wait(10.0) == 128 + signal.SIGTERM
+    finally:
+        runtime.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(10.0)
 
 
 def test_hard_runtime_fetches_safety_over_rpc():
