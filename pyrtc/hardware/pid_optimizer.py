@@ -72,18 +72,24 @@ class PIDOptimizer(Optimizer):
                 self.loop.run("flatten")
             self.loop.run("start")
 
-            result = np.empty(self.num_reads)
-            for i in range(self.num_reads):
-                if self.mode == "strehl":
-                    result[i] = self.strehl_shm.read_new()
-                elif self.mode == "tiptilt":
-                    result[i] = self.strehl_shm.read_new() - 1 * self.tip_tilt_shm.read()
-            score = np.mean(result)
+            score = self._average_new(self._read_metric, self.num_reads)
             self.logger.info("Evaluated PID trial mode=%s score=%s", self.mode, score)
             return score
         except Exception:
             self.logger.exception("Failed while evaluating PID trial")
             raise
+
+    def _read_metric(self):
+        strehl = self._read_new("strehl", self.strehl_shm)
+        if self.mode == "tiptilt":
+            return strehl - float(np.asarray(self.tip_tilt_shm.read()).ravel()[0])
+        return strehl
+
+    def save_state(self):
+        return self._save_loop_state("p_gain", "i_gain", "d_gain", "leaky_gain")
+
+    def restore_state(self, state):
+        self._restore_loop_state(state)
 
     def apply_trial(self, trial):
         try:

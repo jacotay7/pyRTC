@@ -82,15 +82,26 @@ class NCPAOptimizer(Optimizer):
         try:
             self.apply_trial(trial)
 
-            result = np.empty(self.num_reads)
-            for i in range(self.num_reads):
-                result[i] = self.strehl_shm.read_new()
-            score = np.mean(result)
+            score = self._average_new(
+                lambda: self._read_new("strehl", self.strehl_shm), self.num_reads
+            )
             self.logger.info("Evaluated NCPA trial score=%s", score)
             return score
         except Exception:
             self.logger.exception("Failed while evaluating NCPA trial")
             raise
+
+    def save_state(self):
+        # In closed loop the trials change the reference slopes, which reload
+        # from their file; in open loop, the corrector command.
+        return None if self.is_cl else np.array(self.wfc_shm.read(), copy=True)
+
+    def restore_state(self, state):
+        if self.is_cl:
+            self.slopes.set_property("ref_slopes_file", self.ref_slopes_file)
+            self.slopes.run("load_ref_slopes")
+        else:
+            self.write_stream("wfc", state)
 
     def apply_trial(self, trial):
         try:
