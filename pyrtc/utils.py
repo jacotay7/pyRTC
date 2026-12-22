@@ -480,7 +480,11 @@ def bind_socket(host, start_port, max_attempts=1):
     """
     error = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # Allow reuse of socket addresses
+    if sys.platform == "win32":
+        # SO_REUSEADDR lets two Windows processes listen on one port.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     for attempt in range(max_attempts):
         try:
