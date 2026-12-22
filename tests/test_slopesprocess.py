@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from pyrtc.streams import clear_shms
-from testsupport import private_stream
+from testsupport import frame_producer, private_stream
 
 from testsupport import bare_component
 
@@ -544,28 +544,6 @@ def _publish_and_read(proc, wfs, image, timeout=10.0):
         after = publication.count
 
 
-@contextlib.contextmanager
-def _frame_producer(wfs, images):
-    """Write ``images`` round-robin to ``wfs`` from a background thread."""
-
-    stop = threading.Event()
-
-    def run():
-        i = 0
-        while not stop.is_set():
-            wfs.write(images[i % len(images)])
-            i += 1
-            time.sleep(2e-4)
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join(timeout=5)
-
-
 def _wait_for_new_signals(proc, count, timeout=10.0):
     """Wait until ``proc`` has published ``count`` more signal frames."""
 
@@ -608,7 +586,7 @@ def _check_set_pupils_live(gpu_device):
 
         # Resize (and later shrink) the pupils while frames keep arriving.
         for radius in (14, 7):
-            with _frame_producer(wfs, images):
+            with frame_producer(wfs, images):
                 time.sleep(0.05)
                 proc.set_pupils(list(LIVE_LOCS), radius)
                 time.sleep(0.05)
@@ -642,7 +620,7 @@ def _check_take_ref_slopes_live(gpu_device):
             assert isinstance(proc.signal.read(), torch.Tensor)
         proc.set_ref_slopes(np.full(proc.ref_slopes.shape, 0.5, dtype=np.float32))
         proc.ref_slope_count = 5
-        with _frame_producer(wfs, [image]):
+        with frame_producer(wfs, [image]):
             # take_ref_slopes averages the next signal frames; wait until the
             # worker is past the setup image, or its last signal from that
             # image can land in the average (seen on a loaded CI runner).
@@ -830,3 +808,79 @@ def test_shwfs_grid_uses_the_shorter_image_side():
     finally:
         proc.close()
         clear_shms(list(outputs.values()))
+
+
+@contextlib.contextmanager
+def _live_shwfs(**conf):
+    wfs = private_stream("wfs", (32, 32), np.int32)
+    suffix = uuid.uuid4().hex[:8]
+    outputs = {"signal": f"sig_{suffix}", "signal_2d": f"sig2d_{suffix}"}
+    proc = slopes_mod.SlopesProcess(
+        {
+            "type": "SHWFS",
+            "signal_type": "slopes",
+            "sub_ap_spacing": 8,
+            "sub_ap_offset_x": 0,
+            "sub_ap_offset_y": 0,
+            "functions": ["compute_signal"],
+            "input_streams": {"wfs": wfs.name},
+            "output_streams": outputs,
+            **conf,
+        }
+    )
+    try:
+        yield proc, wfs
+    finally:
+        proc.close()
+        clear_shms(list(outputs.values()))
+
+
+def test_changing_the_valid_sub_apertures_on_a_running_shwfs(caplog):
+    """A mask with another count used to make every following frame fail."""
+    image = np.random.default_rng(2).integers(0, 500, (32, 32)).astype(np.int32)
+    with _live_shwfs() as (proc, wfs):
+        proc.start()
+        mask = proc.valid_sub_aps.copy()
+        mask[[0, 4], 0] = False  # both slopes of sub-aperture (0, 0)
+        with frame_producer(wfs, [image]):
+            _wait_for_new_signals(proc, 2)
+            proc.read()  # a consumed count from the old stream must not matter
+            proc.set_valid_sub_aps(mask)
+            _wait_for_new_signals(proc, 2)
+            assert proc.read(block=False).shape == proc.signal_shape == (30,)
+            assert proc.signal_size == 30
+            assert proc.read().shape == (30,)
+            signal_2d = proc.read_stream("signal_2d", block=False)
+            assert signal_2d[0, 0] == 0.0 and np.any(signal_2d)
+        assert "signal length changes from 32 to 30" in caplog.text
+
+        caplog.clear()
+        moved = np.roll(mask, 1, axis=1)  # same count: the stream stays
+        handle = proc.signal
+        proc.set_valid_sub_aps(moved)
+        assert proc.signal is handle
+        assert "new interaction matrix" in caplog.text
+
+        for bad, match in (
+            (np.ones((4, 4)), "geometry needs"),
+            (np.zeros_like(mask), "no valid sub-aperture"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                proc.set_valid_sub_aps(bad)
+            assert np.array_equal(proc.valid_sub_aps, moved)
+
+
+def test_failed_reference_slopes_keep_the_old_reference():
+    image = np.random.default_rng(2).integers(0, 500, (32, 32)).astype(np.int32)
+    with _live_shwfs(ref_slope_count=3) as (proc, wfs):
+        old = np.full(proc.ref_slopes.shape, 0.5, dtype=np.float32)
+        proc.set_ref_slopes(old)
+        with pytest.raises(TimeoutError, match=r"signal.*\(0 of 3 received\)"):
+            proc.take_ref_slopes(timeout=0.05)  # nothing is running
+        assert np.array_equal(proc.ref_slopes, old)
+
+        proc.start()
+        with frame_producer(wfs, [image]):
+            _wait_for_new_signals(proc, 2)
+            proc.take_ref_slopes(timeout=5.0)
+        assert not np.array_equal(proc.ref_slopes, old)
