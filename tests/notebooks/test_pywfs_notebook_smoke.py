@@ -1,54 +1,65 @@
+"""Run every code cell of the PyWFS notebook, in this process.
+
+The notebook uses the example config with the default stream names. The test
+gives every stream a private prefix, so it can run next to other systems.
+"""
+
 import json
+import os
 from pathlib import Path
+import uuid
 
-from pyrtc.loop import Loop
-from pyrtc.science_camera import ScienceCamera
-from pyrtc.slopes_process import SlopesProcess
-from pyrtc.wavefront_corrector import WavefrontCorrector
-from pyrtc.wavefront_sensor import WavefrontSensor
-from pyrtc.utils import read_yaml_file
+import numpy as np
+import pytest
+
+import pyrtc
+from pyrtc.component import Component
+from testsupport import prefix_system_streams
+
+pytest.importorskip("matplotlib")
+try:
+    import pyrtc.hardware.oopao_interface  # noqa: F401  (imports OOPAO)
+except Exception as exc:  # OOPAO missing or incomplete install
+    pytest.skip(f"OOPAO is not importable: {exc}", allow_module_level=True)
+
+NOTEBOOK = Path(__file__).resolve().parents[2] / "examples" / "pywfs" / "pywfs_example_OOPAO.ipynb"
 
 
-def test_pywfs_notebook_surrogate_smoke():
-    repo_root = Path(__file__).resolve().parents[2]
-    notebook_path = repo_root / "examples" / "pywfs" / "pywfs_example_OOPAO.ipynb"
-    config_path = repo_root / "examples" / "pywfs" / "pywfs_OOPAO_config.yaml"
-    param_path = repo_root / "examples" / "pywfs" / "pywfs_OOPAO_params.yaml"
+def test_pywfs_notebook_runs(monkeypatch):
+    prefix = f"t{os.getpid()}_{uuid.uuid4().hex[:6]}_"
+    streams = []
+    clear_shms = pyrtc.clear_shms
+    read_yaml_file = pyrtc.utils.read_yaml_file
 
-    assert notebook_path.exists()
-    assert config_path.exists()
-    assert param_path.exists()
+    def _read_with_private_streams(path):
+        config = read_yaml_file(path)
+        if "loop" in config:
+            streams.extend(prefix_system_streams(config, prefix))
+            config["loop"]["num_iters_im"] = 1  # two pokes for each of 80 modes
+        return config
 
-    notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
-    code_cells = [cell for cell in notebook.get("cells", []) if cell.get("cell_type") == "code"]
-    assert len(code_cells) > 0
+    monkeypatch.setattr(pyrtc.utils, "read_yaml_file", _read_with_private_streams)
+    monkeypatch.setattr(
+        pyrtc, "clear_shms", lambda names: clear_shms([prefix + name for name in names])
+    )
+    monkeypatch.chdir(NOTEBOOK.parent)
 
-    first_code_block = "\n".join("\n".join(cell.get("source", [])) for cell in code_cells[:4])
-    assert 'CONFIG_PATH = Path("pywfs_OOPAO_config.yaml")' in first_code_block
-    assert "read_yaml_file(str(CONFIG_PATH))" in first_code_block
-    assert "pywfs_OOPAO_params.yaml" in first_code_block
+    cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+    namespace = {}
+    try:
+        for index, cell in enumerate(cells):
+            if cell["cell_type"] != "code":
+                continue
+            source = "".join(cell["source"]).replace("RUN_SECONDS = 10", "RUN_SECONDS = 1")
+            exec(compile(source, f"{NOTEBOOK.name}[{index}]", "exec"), namespace)
 
-    conf = read_yaml_file(str(config_path))
-    param = read_yaml_file(str(param_path))
-    for key in ("loop", "wfs", "wfc", "psf", "slopes"):
-        assert key in conf
-    for key in (
-        "resolution",
-        "diameter",
-        "samplingTime",
-        "ngs_band",
-        "ngs_magnitude",
-        "science_band",
-        "science_magnitude",
-        "r0",
-        "L0",
-        "nSubap",
-        "modulation",
-    ):
-        assert key in param
-
-    assert Loop is not None
-    assert WavefrontSensor is not None
-    assert WavefrontCorrector is not None
-    assert SlopesProcess is not None
-    assert ScienceCamera is not None
+        loop = namespace["loop"]
+        assert loop.im.shape == (loop.signal_size, loop.num_modes)
+        assert np.all(np.linalg.norm(loop.im, axis=0) > 0)
+        assert not loop.alive  # the last cell closes the system
+        assert streams
+    finally:
+        for value in list(namespace.values()):
+            if isinstance(value, Component):
+                value.close()
+        clear_shms(streams)
