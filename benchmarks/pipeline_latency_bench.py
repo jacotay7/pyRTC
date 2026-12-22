@@ -157,7 +157,7 @@ def _write_interaction_matrix(config: dict) -> None:
         height //= downsample
     num_regions = min(width, height) // int(config["slopes"]["sub_ap_spacing"])
     layout = _default_wfc_layout(int(config["wfc"]["num_actuators"]))
-    matrix = build_synthetic_shwfs_response_matrix(
+    matrix = -build_synthetic_shwfs_response_matrix(
         num_regions, int(config["wfc"]["num_modes"]), layout
     )
     save_calibration(config["loop"]["im_file"], matrix.astype(np.float32), "interaction_matrix")

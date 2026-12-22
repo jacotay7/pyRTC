@@ -5,12 +5,14 @@ must demonstrably reduce the measured residual once the IM is calibrated
 through the live pipeline and the loop is closed.
 """
 
+import importlib.util
 import os
 import time
 import uuid
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from pyrtc import RTCManager, clear_shms, open_stream
 from pyrtc.calibration import save_calibration
@@ -80,3 +82,38 @@ def test_synthetic_loop_converges_after_calibration(tmp_path):
     finally:
         manager.close()
         clear_shms(streams)
+
+
+@pytest.mark.parametrize("mode", ["soft", "hard"])
+def test_example_interaction_matrix_closes_the_loop_without_calibration(tmp_path, mode):
+    """The IM that ``--no-calibration`` uses must have the sign of a measured one."""
+
+    script = SYNTHETIC_CONFIG_PATH.with_name(f"synthetic_shwfs_{mode}_rtc_example.py")
+    spec = importlib.util.spec_from_file_location(f"_synthetic_{mode}_example", script)
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+
+    config = read_system_config(SYNTHETIC_CONFIG_PATH)
+    streams = prefix_system_streams(config, f"t{os.getpid()}_{uuid.uuid4().hex[:6]}_")
+    config["loop"]["im_file"] = str(tmp_path / "im.npy")
+    example.ensure_synthetic_interaction_matrix(config)
+
+    # The functions of the hard example are the same; run both in one process.
+    with RTCManager.from_config(
+        config, config_path=str(SYNTHETIC_CONFIG_PATH), mode="soft"
+    ) as manager:
+        try:
+            manager.start()
+            time.sleep(0.5)
+            loop = manager.get_component("loop")
+            with open_stream(loop.input_stream_name("signal")) as signal_stream:
+                loop.stop()
+                loop.flatten()
+                time.sleep(0.2)
+                open_loop_rms = _residual_rms(signal_stream)
+                loop.start()
+                time.sleep(2.0)
+                closed_loop_rms = _residual_rms(signal_stream)
+        finally:
+            clear_shms(streams)
+    assert closed_loop_rms < 0.5 * open_loop_rms

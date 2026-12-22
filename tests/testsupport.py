@@ -155,7 +155,7 @@ def private_synthetic_config(workdir, *, prefix=None, include_psf=True):
     side = min(int(config["wfs"]["width"]), int(config["wfs"]["height"]))
     num_regions = side // int(config["slopes"]["sub_ap_spacing"])
     layout = _default_wfc_layout(int(config["wfc"]["num_actuators"]))
-    response = build_synthetic_shwfs_response_matrix(
+    response = -build_synthetic_shwfs_response_matrix(
         num_regions, int(config["wfc"]["num_modes"]), layout
     )
     im_path = workdir / f"{prefix}_im.npy"
