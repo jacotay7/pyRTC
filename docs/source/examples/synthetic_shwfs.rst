@@ -22,6 +22,7 @@ The example assets live under `examples/synthetic_shwfs/`:
 - `config.yaml`: single runnable config used by both soft and hard modes
 - `synthetic_shwfs_soft_rtc_example.py`: manager-driven soft-RTC tutorial script with direct object access
 - `synthetic_shwfs_hard_rtc_example.py`: manager-driven hard-RTC tutorial script with proxy-style access
+- `cacofoni_asm_example.py`: the same system with slow actuators, as on an adaptive secondary mirror, calibrated through the turbulence with CACOFONI (see :doc:`../components/loop`)
 
 The synthetic hardware implementations live in `pyrtc/hardware/synthetic_systems.py`.
 

@@ -114,6 +114,9 @@ aliases.
   frame-dependent calibration file must go through this module too, and a
   change to image or slope conventions needs a new `CALIBRATION_FORMAT` and
   conversion. Corrector files (flat, M2C, layouts) stay plain `.npy`.
+  The module also holds the CACOFONI algorithm (`cacofoni_*`, on-sky IM from
+  one modulation frequency per mode) as plain numpy; `Loop.cacofoni_im` and
+  `Loop.measure_transfer_function` run it on a live system.
 - `pyrtc/latency.py` — stream latency measurement. `pyrtc/exporters/` — AOTPy
   export of telemetry sessions.
 - `pyrtc/hardware/` — reference adapters:
@@ -455,6 +458,10 @@ ruff check . && ruff format --check .    # lint, as in CI
 
 ## Maintainer guidance
 
+- Do not add a file where an existing one covers the topic. Extend the module,
+  test file, docs page or example config that is already there (a new
+  calibration method goes in `calibration.py` and `loop.py`, not in a module
+  of its own). Add a file only for a topic that has no home yet.
 - The shared-memory layer lives in pyshmem. The migration to it is meant to
   make pyrtc simpler, so use pyshmem features rather than duplicating them.
 - Fix pyshmem issues at the source (in the pyshmem repository), not with
