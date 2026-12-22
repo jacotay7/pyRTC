@@ -25,9 +25,10 @@ The following example shows the typical `soft-RTC` pattern for science-camera se
   sci = ScienceCamera(conf["psf"])
   sci.start()
 
-  # The short-exposure and long-exposure products are written to shared memory.
-  sci.expose()
-  sci.integrate()
+  # The functions in the config ("expose", "integrate") now run in worker
+  # threads and write the short and long exposures to shared memory.
+  short_exposure = sci.read()
+  long_exposure = sci.read_long()
 
 Hard-RTC Example
 ----------------
@@ -43,7 +44,7 @@ If the science camera is tied to a specific vendor SDK or operational process bo
 
   sci = HardwareLauncher('path/to/pyrtc/hardware/myScienceCamera.py', config, port)
   sci.launch()
-  sci.run("integrate")
+  sci.run("take_dark")
 
 Operational Notes
 -----------------

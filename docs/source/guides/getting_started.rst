@@ -200,7 +200,7 @@ If you installed the `viewer` extra, the package exposes command-line tools for 
 .. code-block:: bash
 
 	pyrtc-view wfs
-	pyrtc-shm-monitor
+	pyrtc-shm-monitor strehl    # plot a one-value stream over time
 	pyshmem list        # clean up with: pyshmem unlink NAME ...
 
 See :doc:`gui_and_viewer` for the viewer's displays and the manager GUI.
@@ -222,7 +222,7 @@ Useful one-off overrides:
 .. code-block:: bash
 
 	pyrtc-view wfs --log-level DEBUG
-	pyrtc-shm-monitor --log-dir logs
+	pyrtc-shm-monitor strehl --log-dir logs
 	pyrtc-measure-latency signal wfc --log-file latency.log
 
 You can also set logging once in the shell for multi-process runs:

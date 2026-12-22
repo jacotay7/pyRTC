@@ -322,7 +322,7 @@ Viewer and CLI tools:
 
 ```bash
 pyrtc-view wfs --log-level INFO
-pyrtc-shm-monitor --log-dir logs
+pyrtc-shm-monitor strehl --log-dir logs
 pyshmem list                # streams are pyshmem streams; unlink/purge them with the pyshmem CLI
 pyrtc-measure-latency signal wfc --log-file latency.log
 pyrtc-isio-bridge to-isio wfs pyrtc_wfs   # mirror a stream to ImageStreamIO (milk/CACAO)

@@ -1,6 +1,14 @@
+import ast
+import inspect
 import json
+from pathlib import Path
 import subprocess
 import sys
+import textwrap
+import uuid
+
+import pyshmem
+import pytest
 
 import pyrtc
 
@@ -136,3 +144,86 @@ def test_version_comes_from_the_pyrtcao_distribution(monkeypatch):
     monkeypatch.setattr(telemetry.importlib_metadata, "version", fake_version)
     assert telemetry._resolve_pyrtc_version() == "0+unknown"
     assert asked == ["pyrtcao"]
+
+
+DOCS = Path(__file__).resolve().parents[1] / "docs" / "source"
+
+
+def _first_python_block(page):
+    """Return the page's first ``.. code-block:: python``, its soft-RTC example."""
+
+    lines = (DOCS / page).read_text(encoding="utf-8").splitlines()
+    start = lines.index(".. code-block:: python") + 1
+    block = []
+    for line in lines[start:]:
+        if line and not line[0].isspace():
+            break
+        block.append(line)
+    return textwrap.dedent("\n".join(block))
+
+
+def test_component_page_examples_run(tmp_path, monkeypatch):
+    """Run the soft-RTC examples of the component pages as one chain."""
+
+    np = pytest.importorskip("numpy")
+    plt = pytest.importorskip("matplotlib.pyplot")
+    from pyrtc import streams
+    from pyrtc.component import Component
+
+    # The examples use the default stream names, which a real system on this
+    # host may be using. Give every name a private prefix at the pyshmem layer.
+    prefix = f"t{uuid.uuid4().hex[:8]}_"
+    names = set()
+
+    class _PrivatePyshmem:
+        def __getattr__(self, attribute):
+            value = getattr(pyshmem, attribute)
+            if attribute not in ("create", "open", "unlink", "unlink_quiet"):
+                return value
+
+            def _call(name, *args, **kwargs):
+                names.add(prefix + name)
+                return value(prefix + name, *args, **kwargs)
+
+            return _call
+
+    monkeypatch.setattr(streams, "pyshmem", _PrivatePyshmem())
+    monkeypatch.setattr(plt, "show", lambda: None)
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "loop: {gain: 0.3, functions: [standard_integrator]}\n"
+        "psf: {name: example, width: 32, height: 32, dark_count: 4, integration: 4, functions: []}\n"
+    )
+
+    namespaces = []
+    try:
+        for page in ("wfs", "slopes", "wfc", "loop", "scicam"):
+            code = _first_python_block(f"components/{page}.rst")
+            namespaces.append({})
+            code = code.replace("path/to/config.yaml", config_path.as_posix())
+            exec(compile(code, f"{page}.rst", "exec"), namespaces[-1])
+            if page == "loop":
+                loop = namespaces[-1]["loop"]
+                assert np.count_nonzero(loop.cm) > 0
+                assert loop.gain == 0.1
+    finally:
+        for namespace in namespaces:
+            for value in namespace.values():
+                if isinstance(value, Component):
+                    value.close()
+        plt.close("all")
+        for name in names:
+            pyshmem.unlink_quiet(name)
+
+
+def test_telemetry_page_example_uses_real_arguments():
+    page = (DOCS / "guides" / "telemetry_aotpy_export.rst").read_text(encoding="utf-8")
+    call = ast.parse(_first_python_block("guides/telemetry_aotpy_export.rst"))
+    keywords = {
+        keyword.arg
+        for node in ast.walk(call)
+        if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "save"
+        for keyword in node.keywords
+    }
+    assert keywords and keywords <= set(inspect.signature(pyrtc.Telemetry.save).parameters)
+    assert "semanticTags" not in page
