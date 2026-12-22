@@ -138,6 +138,9 @@ class WavefrontCorrector(Component):
     saturated_actuators = 0
     command_min = None
     command_max = None
+    # Index of each actuator in the 2D view, for adapters whose actuator order
+    # is not the row-major order of ``layout``.
+    display_sites = None
     _limit_cache = None
     _saturated_frames = 0
     _last_saturation_warning = 0.0
@@ -651,7 +654,8 @@ class WavefrontCorrector(Component):
         # If we have a 2D SHM instance, update it
         if self.correction_vector_2d is not None:
             self.correction_vector_2d_template.fill(0)
-            self.correction_vector_2d_template[self.layout] = self.current_shape - self.flat
+            sites = self.layout if self.display_sites is None else self.display_sites
+            self.correction_vector_2d_template[sites] = self.current_shape - self.flat
             self.write_stream("wfc_2d", self.correction_vector_2d_template)
         # Overwrite with hardware instructions after this to send to hardware
         return

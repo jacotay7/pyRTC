@@ -668,6 +668,15 @@ class OOPAOInterface(Component):
         self.context.remove_atmosphere()
         self.logger.info("Disabled OOPAO atmosphere")
 
+    def close(self, *args, **kwargs):
+        """Close the provider; standalone, the components it built as well."""
+        if getattr(self, "_standalone_mode", False):
+            for name in ("wfs_interface", "dm_interface", "psf_interface"):
+                component = getattr(self, name, None)
+                if component is not None:
+                    component.close(*args, **kwargs)
+        super().close(*args, **kwargs)
+
     def get_hardware(self):
         """Return the wrapped WFS, WFC, and PSF components in standalone mode."""
 
