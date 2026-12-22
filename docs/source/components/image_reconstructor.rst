@@ -48,8 +48,8 @@ Set exactly one of:
 ``model_file``
   An exported program (``.pt2``, from ``torch.export.save``) or a TorchScript
   file (any other suffix, from ``torch.jit.save``). Export in eval mode;
-  exported modules keep the mode they were exported in. TorchScript is
-  deprecated in recent PyTorch releases, so prefer ``.pt2`` for new models.
+  exported modules keep the mode they were exported in. Prefer ``.pt2``:
+  recent PyTorch releases (seen with 2.16) can no longer load TorchScript.
 
 ``model_factory``
   A Python callable returning an ``nn.Module``, as ``"package.module:function"``.

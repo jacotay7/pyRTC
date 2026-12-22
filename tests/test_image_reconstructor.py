@@ -206,9 +206,13 @@ def test_load_model_from_files_factory_and_state_dict(tmp_path, factory_file):
     expected = reference_output(reference, image)
 
     script_path = tmp_path / "model.ts"
-    torch.jit.save(torch.jit.script(reference), str(script_path))
-    scripted = load_torch_model(model_file=str(script_path))
-    np.testing.assert_allclose(reference_output(scripted, image), expected, rtol=1e-6)
+    if hasattr(torch.jit, "load"):
+        torch.jit.save(torch.jit.script(reference), str(script_path))
+        scripted = load_torch_model(model_file=str(script_path))
+        np.testing.assert_allclose(reference_output(scripted, image), expected, rtol=1e-6)
+    else:
+        with pytest.raises(RuntimeError, match="torch.export.save"):
+            load_torch_model(model_file=str(script_path))
 
     export_path = tmp_path / "model.pt2"
     example = (torch.zeros(1, 1, *IMAGE_SHAPE),)
@@ -389,16 +393,16 @@ def test_component_rejects_a_model_with_the_wrong_output_size(make_reconstructor
     assert after == before
 
 
-@pytest.mark.filterwarnings("ignore:`torch.jit:DeprecationWarning")
 def test_component_loads_the_configured_model_and_scale(make_reconstructor, tmp_path):
     reference = tiny_net(seed=4)
-    script_path = tmp_path / "model.ts"
-    torch.jit.save(torch.jit.script(reference), str(script_path))
+    model_path = tmp_path / "model.pt2"
+    example = (torch.zeros(1, 1, *IMAGE_SHAPE),)
+    torch.export.save(torch.export.export(reference.eval(), example), str(model_path))
     scale = np.arange(1, SIGNAL_SIZE + 1, dtype=np.float32)
     scale_path = tmp_path / "scale.npy"
     np.save(scale_path, scale)
     reconstructor, wfs = make_reconstructor(
-        model_file=str(script_path), output_scale_file=str(scale_path), sqrt_stretch=True
+        model_file=str(model_path), output_scale_file=str(scale_path), sqrt_stretch=True
     )
     image = random_image()
     wfs.write(image, frame_id=1)
