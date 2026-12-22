@@ -430,7 +430,7 @@ def test_health_check_degraded_when_component_not_running():
     launcher.process = _FakeProcess(exit_code=None)
     launcher.running = True
     launcher.write = lambda message: None
-    launcher.read = lambda: {"status": "OK", "property": False, "protocol": PROTOCOL_VERSION}
+    launcher.read = lambda: {"status": "OK", "property": {"running": False, "failing": {}}}
 
     health = launcher.health_check()
 
@@ -443,7 +443,7 @@ def test_health_check_running():
     launcher.process = _FakeProcess(exit_code=None)
     launcher.running = True
     launcher.write = lambda message: None
-    launcher.read = lambda: {"status": "OK", "property": True, "protocol": PROTOCOL_VERSION}
+    launcher.read = lambda: {"status": "OK", "property": {"running": True, "failing": {}}}
 
     health = launcher.health_check()
 
@@ -596,6 +596,14 @@ def test_numpy_properties_travel_over_rpc(connected):
     assert isinstance(hardware.flat, np.ndarray)
     assert hardware.flat.dtype == np.float32
     assert hardware.flat.tolist() == [1.0, 2.0, 3.0]
+
+
+def test_health_check_reports_failing_workers(connected):
+    launcher, hardware = connected
+    failing = {"expose": {"count": 3, "since": 1.0, "error": "camera lost"}}
+    assert launcher.health_check()["failing"] == {}  # hardware without health_status()
+    hardware.health_status = lambda: {"running": True, "failing": failing}
+    assert launcher.health_check()["failing"] == failing
 
 
 def test_run_passes_keyword_arguments(connected):

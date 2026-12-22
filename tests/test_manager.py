@@ -1,4 +1,5 @@
 import copy
+import logging
 import signal
 import socket
 import time
@@ -10,7 +11,8 @@ import yaml
 
 from testsupport import private_synthetic_config, publishing_chain
 from pyrtc.calibration import save_calibration
-from pyrtc.manager import HardComponentRuntime, RTCManager
+from pyrtc.component import Component
+from pyrtc.manager import HardComponentRuntime, RTCManager, SoftComponentRuntime
 from pyrtc.rpc import _JsonReader, _socket_send_json
 from pyrtc.streams import (
     clear_shms,
@@ -286,6 +288,122 @@ def test_terminated_hard_component_still_closes(private_system):
         if process.poll() is None:
             process.kill()
             process.wait(10.0)
+
+
+class _Flaky(Component):
+    """Fails on every frame while ``broken`` is set."""
+
+    broken = True
+    built = 0
+
+    def __init__(self, conf, resource=None):
+        super().__init__(conf)
+        type(self).built += 1
+        self.resource = resource
+
+    def expose(self):
+        if self.broken:
+            raise RuntimeError("camera lost")
+        time.sleep(0.001)
+
+
+def _wait_for(condition, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _flaky_runtime(**kwargs):
+    component_class = type("Flaky", (_Flaky,), {})
+    return SoftComponentRuntime("wfs", component_class, {"functions": ["expose"]}, **kwargs)
+
+
+def test_failing_worker_shows_in_the_component_state():
+    runtime = _flaky_runtime(heartbeat_timeout=0.3)
+    runtime.start()
+    try:
+        _wait_for(lambda: runtime.refresh_health() == "degraded")
+        assert "expose failed" in runtime.error
+        assert "camera lost" in runtime.error
+        _wait_for(lambda: runtime.refresh_health() == "failed")
+
+        runtime.component.broken = False
+        _wait_for(lambda: runtime.refresh_health() == "running")
+        assert runtime.error is None
+        assert "camera lost" in runtime.last_error
+    finally:
+        runtime.close()
+
+
+def test_failing_worker_does_not_flood_the_log(caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("pyrtc"), "propagate", True)
+    runtime = _flaky_runtime()
+    runtime.start()
+    try:
+        _wait_for(lambda: runtime.component.health_status()["failing"]["expose"]["count"] >= 5)
+    finally:
+        runtime.close()
+    assert sum("'expose' failed" in message for message in caplog.messages) == 1
+
+
+def test_restart_rebuilds_a_failed_or_closed_component_only():
+    runtime = _flaky_runtime(heartbeat_timeout=0.0)
+    runtime.start()
+    first = runtime.component
+    try:
+        _wait_for(lambda: runtime.refresh_health() == "failed")
+        runtime.component_class.broken = False
+        runtime.restart(reason="test")
+        second = runtime.component
+        assert second is not first
+        assert runtime.refresh_health() == "running"
+
+        runtime.restart(reason="test")  # healthy: resumed, so it keeps its state
+        assert runtime.component is second
+
+        second.close()
+        assert runtime.refresh_health() == "failed"
+        runtime.restart(reason="test")
+        assert runtime.component is not second
+        assert runtime.refresh_health() == "running"
+    finally:
+        runtime.close()
+
+
+def test_rebuilt_provider_is_passed_on_to_its_users():
+    manager = RTCManager.from_config({})
+    provider = _flaky_runtime(heartbeat_timeout=0.0)
+    provider.start()
+    user = SoftComponentRuntime(
+        "psf", type("User", (_Flaky,), {"broken": False}), {}, shared_resource=provider.component
+    )
+    user.resource_section = "wfs"
+    user.start()
+    manager.runtimes = {"wfs": provider, "psf": user}
+    try:
+        _wait_for(lambda: provider.refresh_health() == "failed")
+        manager._restart_runtime(provider, reason="test")
+        assert user.component.resource is provider.component
+        assert user.refresh_health() == "running"
+    finally:
+        user.close()
+        provider.close()
+
+
+def test_unresponsive_child_fails_after_the_heartbeat_timeout():
+    class SilentLauncher:
+        def health_check(self, timeout=None):
+            return {"state": "degraded", "error": "timed out", "unresponsive": True}
+
+    runtime = HardComponentRuntime(
+        "wfs", _Flaky, "wfs.py", "config.yaml", 5601, heartbeat_timeout=0.1
+    )
+    runtime.launcher = SilentLauncher()
+    runtime.desired_running = True
+    assert runtime.refresh_health() == "degraded"
+    time.sleep(0.15)
+    assert runtime.refresh_health() == "failed"
 
 
 def test_hard_runtime_fetches_safety_over_rpc():

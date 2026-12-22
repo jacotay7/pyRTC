@@ -512,6 +512,13 @@ class HardwareLauncher:
             process.wait(timeout=TERMINATE_TIMEOUT)
 
     def health_check(self, *, timeout=None) -> dict:
+        """Ask the child for its health; the manager's supervisor calls this.
+
+        Besides ``state`` and ``error``, the result has ``unresponsive`` set
+        when the child did not answer, and in ``failing`` the worker functions
+        that raise (see :meth:`pyrtc.component.Component.health_status`).
+        """
+
         if not self.is_process_alive():
             exit_code = None if self.process is None else self.process.poll()
             return {
@@ -531,33 +538,20 @@ class HardwareLauncher:
                 "error": None,
             }
 
+        health = {"state": "degraded", "pid": self.pid, "error": None}
         try:
-            running = self._request(
-                {"type": "get", "property": "running", "protocol": PROTOCOL_VERSION},
-                timeout=timeout,
+            status = self._request(
+                {"type": "health", "protocol": PROTOCOL_VERSION}, timeout=timeout
             )
         except RpcError as exc:
-            return {
-                "state": "degraded",
-                "pid": self.pid,
-                "last_contact_time": self.last_contact_time,
-                "error": str(exc),
-            }
-
-        if not bool(running):
-            return {
-                "state": "degraded",
-                "pid": self.pid,
-                "last_contact_time": self.last_contact_time,
-                "error": "component reported running=False",
-            }
-
-        return {
-            "state": "running",
-            "pid": self.pid,
-            "last_contact_time": self.last_contact_time,
-            "error": None,
-        }
+            health.update(error=str(exc), unresponsive=True)
+        else:
+            if not status["running"]:
+                health["error"] = "component reported running=False"
+            else:
+                health.update(state="running", failing=status["failing"])
+        health["last_contact_time"] = self.last_contact_time
+        return health
 
 
 class Listener:
@@ -669,6 +663,20 @@ class Listener:
             except Exception as exc:
                 logger.exception("Listener shutdown request failed")
                 return self._bad(f"shutdown failed: {exc}")
+
+        if request_type == "health":
+            message = dict(self.OKMessage)
+            try:
+                health_status = getattr(self.hardware, "health_status", None)
+                if callable(health_status):
+                    message["property"] = _json_safe(health_status())
+                else:  # not a Component, e.g. a simulator started by hand
+                    running = bool(getattr(self.hardware, "running", True))
+                    message["property"] = {"running": running, "failing": {}}
+            except Exception as exc:
+                logger.exception("Listener health request failed")
+                return self._bad(f"health failed: {exc}")
+            return message
 
         if request_type == "get":
             property_name = request.get("property")

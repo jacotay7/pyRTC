@@ -142,6 +142,7 @@ class Component:
         self.work_threads = []
         self.worker_functions = []
         self._workers_lock = threading.Lock()
+        self._failing_workers = {}
         self.section_name = conf.get("_sectionName")
         self.system_streams = dict(conf.get("_systemStreams", {}))
         self._stream_inputs = {}
@@ -332,6 +333,30 @@ class Component:
         if stream is None:
             stream = self._stream_object(name)
         stream.write(arr, frame_id=self.frame_id)
+
+    def _record_worker_failure(self, function_name: str, exc: Exception) -> int:
+        """Note that a worker function raised; return how often in a row it has."""
+
+        previous = self._failing_workers.get(function_name)
+        count = 1 if previous is None else previous["count"] + 1
+        # Replaced as a whole, so health_status() never sees half an update.
+        self._failing_workers[function_name] = {
+            "count": count,
+            "since": time.time() if previous is None else previous["since"],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return count
+
+    def health_status(self) -> dict:
+        """Report whether the component runs and which worker functions fail.
+
+        ``failing`` maps the name of each worker function whose last call
+        raised to the number of failures in a row (``count``), the time of the
+        first of them (``since``) and the last ``error``. The manager turns
+        this into the component's state.
+        """
+
+        return {"running": bool(self.running), "failing": dict(self._failing_workers)}
 
     @classmethod
     def describe(cls):

@@ -99,6 +99,19 @@ A component moves through three states:
 
 Long-lived processes (the manager GUI, notebooks, benchmarks, test suites) must close a manager they are done with. Worker threads keep a reference to their started component, so garbage collection alone never ends them, and on Windows an open handle keeps a shared-memory name alive, which blocks rebuilding that stream with a new shape.
 
+Component Health
+----------------
+
+``manager.status()`` gives each component a state:
+
+- ``running``: the last call of every worker function succeeded.
+- ``degraded``: a worker function raises (it is retried), a hard-RTC child does not answer, or the component was stopped behind the manager's back.
+- ``failed``: a child process has exited, or a worker function has failed, or a child has not answered, for ``manager.heartbeat_timeout`` seconds (5 by default).
+
+``error`` names the failing function and its exception. The log gets the traceback once, then a line every 10 s.
+
+With ``manager.restart_policy: on-failure`` (or ``component_restart_policies`` per component) the manager restarts a failed component. It closes the component and constructs it again from the config, so changes made at run time are lost. Components that use it as their ``resource`` are rebuilt with it.
+
 Shared Memory
 -------------
 
