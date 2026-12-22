@@ -169,7 +169,9 @@ pip install pyrtcao[gui]       # Qt manager GUI
 pip install pyrtcao[aotpy]
 pip install pyrtcao[docs]
 pip install pyrtcao[gpu]
+pip install pyrtcao[torch]         # PyTorch models: TorchImageReconstructor
 pip install pyrtcao[specula]
+pip install pyrtcao[oopao]         # OOPAO simulator backend
 pip install pyrtcao[hcipy]         # HCIPy simulator backend
 pip install pyrtcao[genicam]       # Harvesters: GenICam camera adapters
 pip install pyrtcao[micromanager]  # pymmcore-plus: Micro-Manager camera adapters

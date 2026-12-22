@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
 
 from pyrtc.logging_utils import add_logging_cli_args, configure_logging_from_args
@@ -62,14 +61,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     add_logging_cli_args(parser)
     return parser
-
-
-def _default_output_path(args) -> Path:
-    source_name = args.source_shm or "path"
-    target_name = args.target_shm or "path"
-    safe_source = source_name.replace("/", "_")
-    safe_target = target_name.replace("/", "_")
-    return Path(f"jitter_{safe_source}_to_{safe_target}_{args.tag}.pdf")
 
 
 def _resolve_stream_path(args):
@@ -149,16 +140,10 @@ def main(argv=None) -> int:
         title = f"pyrtc Latency ({report_payload['source_shm']} -> {report_payload['target_shm']}, tag={args.tag})"
         plot_latency_histogram(total_latency, title=title, bins=args.bins, xrange=args.xrange)
         if args.output:
-            output_path = Path(args.output)
-        elif args.show_plot:
-            output_path = None
-        else:
-            output_path = _default_output_path(args)
-        if output_path is not None:
             from matplotlib import pyplot as plt
 
-            plt.savefig(output_path)
-            logger.info("Saved latency plot to %s", output_path)
+            plt.savefig(args.output)
+            logger.info("Saved latency plot to %s", args.output)
         if args.show_plot:
             from matplotlib import pyplot as plt
 
