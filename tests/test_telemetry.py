@@ -1,5 +1,6 @@
 import numpy as np
 import importlib
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -209,6 +210,22 @@ def test_save_keeps_the_frames_of_a_stream_that_stalls(monkeypatch, tmp_path):
 
 
 def test_save_without_any_frame_leaves_no_session(monkeypatch, tmp_path):
+    # Windows cannot delete a mapped file, so the maps must be closed first.
+    maps = []
+    open_memmap = np.lib.format.open_memmap
+
+    def recording_open_memmap(*args, **kwargs):
+        maps.append(open_memmap(*args, **kwargs))
+        return maps[-1]
+
+    rmtree = shutil.rmtree
+
+    def rmtree_unmapped(*args, **kwargs):
+        assert maps and all(data._mmap.closed for data in maps)
+        rmtree(*args, **kwargs)
+
+    monkeypatch.setattr(np.lib.format, "open_memmap", recording_open_memmap)
+    monkeypatch.setattr("pyrtc.telemetry.shutil.rmtree", rmtree_unmapped)
     telemetry, _streams = _private_telemetry(monkeypatch, tmp_path, "signal")
     with pytest.raises(TimeoutError, match="nothing saved"):
         telemetry.save("signal", 5, timeout=0.2)

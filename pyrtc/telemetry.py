@@ -359,6 +359,13 @@ class _StreamCapture:
             self._closed = True
             self.shm.close()
 
+    def discard(self) -> None:
+        """Release the files, so Windows can delete them."""
+
+        for data in (getattr(self, "frames", None), getattr(self, "timestamps", None)):
+            if data is not None:
+                data._mmap.close()
+
     def finalize(self, session_dir) -> dict:
         self.frames.flush()
         self.timestamps.flush()
@@ -831,6 +838,8 @@ class Telemetry(Component):
             return self.most_recent_save
         except Exception:
             if not any(capture.captured for capture in captures):
+                for capture in captures:
+                    capture.discard()
                 shutil.rmtree(session_dir, ignore_errors=True)
             component_logger.exception(
                 "Failed to save telemetry streams %s", [spec["name"] for spec in specs]
