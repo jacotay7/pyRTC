@@ -13,7 +13,8 @@ import numpy as np
 import yaml
 
 import pyrtc
-from pyrtc import RTCManager, clear_shms, open_stream
+from pyrtc.manager import RTCManager
+from pyrtc.streams import clear_shms, open_stream
 from pyrtc.logging_utils import add_logging_cli_args, configure_logging_from_args
 
 EXAMPLE_CONFIG = "examples/synthetic_shwfs/config.yaml"
