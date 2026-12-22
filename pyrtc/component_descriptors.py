@@ -720,7 +720,11 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=1,
             ),
             ConfigFieldDescriptor(
-                "delay", "int", "Artificial delay in frames.", default=0, minimum=0
+                "delay",
+                "int",
+                "Command-to-signal lag for 'docrime', in frames (0 uses the measured round trip).",
+                default=0,
+                minimum=0,
             ),
             ConfigFieldDescriptor(
                 "im_method",

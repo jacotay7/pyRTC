@@ -227,7 +227,9 @@ class Loop(Component):
     num_iters_im : int, optional
         Number of iterations for interaction matrix computation. Default is 100.
     delay : int, optional
-        Delay for corrections. Default is 0.
+        Frames from a command until the first signal frame that shows it, used
+        by the ``docrime`` calibration. 0 uses the round trip measured by
+        :meth:`check_round_trip`. Default is 0.
     im_method : str, optional
         Interaction-matrix calibration method: ``push-pull`` (one mode at a
         time), ``hadamard`` (multiplexed push-pull over Hadamard patterns) or
@@ -336,7 +338,7 @@ class Loop(Component):
     num_iters_im : int
         Number of iterations for interaction matrix computation.
     delay : int
-        Delay for corrections.
+        Command-to-signal lag for ``docrime``, in frames (0: measured).
     im_method : str
         Method for interaction matrix computation (lower case).
     im_settle_frames : int
@@ -1011,10 +1013,43 @@ class Loop(Component):
         self.im = im.astype(self.signal_dtype)
         return
 
+    def _docrime_lag(self) -> int:
+        """Return the command-to-signal lag, in frames, that DOCRIME correlates at.
+
+        A signal frame cannot show a command sent after it was read, so the
+        lag is at least 1. At a wrong lag the IM is only noise.
+        """
+
+        component_logger = getattr(self, "logger", logger)
+        measured = getattr(self, "last_round_trip_frames", None)
+        if self.delay < 1:
+            if measured is None:
+                component_logger.warning(
+                    "DOCRIME: no 'delay' configured and no measured round trip; assuming a "
+                    "lag of 1 frame. Run check_round_trip() or set 'delay'"
+                )
+                return 1
+            return int(measured)
+        if measured is not None and int(measured) != int(self.delay):
+            component_logger.warning(
+                "DOCRIME correlates at the configured delay=%s frame(s), but the measured round "
+                "trip is %s; the interaction matrix is noise if the configured value is wrong "
+                "(delay=0 uses the measured one)",
+                self.delay,
+                measured,
+            )
+        return int(self.delay)
+
     def docrime_im(self):
         """
         Compute the interaction matrix using the DOCRIME method.
+
+        Sends a new random command every frame and correlates each signal
+        frame with the command sent ``delay`` frames earlier.
         """
+        lag = self._docrime_lag()
+        self.docrime_buffer = np.zeros((1 + lag, self.num_modes, 1), dtype=self.wfc_dtype)
+
         # Send the flat command to the WFC
         self.flatten()
 

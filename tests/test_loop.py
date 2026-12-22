@@ -620,6 +620,58 @@ def test_compute_im_dispatches_hadamard_and_rejects_unknown_methods(monkeypatch)
         loop.compute_im()
 
 
+def _lagged_docrime(lag, **conf):
+    """Calibrate with DOCRIME on a lock-step sensor that shows a command ``lag`` frames later."""
+    true_im = _true_im()
+    signal, wfc = private_stream("signal", (12,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(12, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "im_method": "docrime",
+            "num_iters_im": 1500,
+            "poke_amp": 0.1,
+            **conf,
+        }
+    )
+    commands = [np.zeros(6, dtype=np.float32)] * lag
+    read_stream = loop.read_stream
+
+    def read_next_frame(name, **kwargs):
+        if name == "signal":
+            commands.append(wfc.read().copy())
+            signal.write(true_im @ commands[-lag])
+        return read_stream(name, **kwargs)
+
+    loop.read_stream = read_next_frame
+    try:
+        loop.compute_im()
+        return np.linalg.norm(loop.im - true_im) / np.linalg.norm(true_im)
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize("lag", [1, 3])
+def test_docrime_uses_the_measured_round_trip_by_default(lag, caplog):
+    assert _lagged_docrime(lag) < 1e-3
+    assert "DOCRIME" not in caplog.text
+
+
+def test_docrime_warns_when_the_configured_delay_is_not_the_round_trip(caplog):
+    assert _lagged_docrime(2, delay=2) < 1e-3
+    assert "DOCRIME" not in caplog.text
+    assert _lagged_docrime(2, delay=1) > 0.5
+    assert "configured delay=1 frame(s), but the measured round trip is 2" in caplog.text
+
+
+def test_docrime_without_a_round_trip_check_assumes_one_frame(caplog):
+    assert _lagged_docrime(1, im_round_trip_check=False) < 1e-3
+    assert "assuming a lag of 1 frame" in caplog.text
+
+
 def _watchdog_loop(action="hold", timeout=0.05):
     signal = private_stream("wd_signal", (4,), "float32")
     signal.write(np.ones(4, dtype=np.float32))
