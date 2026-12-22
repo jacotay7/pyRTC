@@ -45,14 +45,15 @@ def work(obj, function_name, affinity):
     it until a call succeeds.
     """
     set_affinity_and_priority(function_name, affinity, getattr(obj, "realtime_priority", 0))
-    work_function = getattr(obj, function_name, None)
+    work_function = obj._worker_call(function_name)
     counts = obj._worker_counts.setdefault(function_name, {"calls": 0, "failures": 0, "last": 0.0})
     failing = False
     last_logged = 0.0
     while obj.alive:
         if obj.running:
             try:
-                work_function()
+                if not work_function():
+                    continue
                 counts["calls"] += 1
                 counts["last"] = time.monotonic()
                 if failing:
