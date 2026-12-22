@@ -25,6 +25,11 @@ from pyrtc.utils import read_yaml_file  # noqa: E402
 from testsupport import drain_in_flight_signal, prefix_system_streams
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# Frames dropped after each calibration poke. On a loaded machine a frame can take
+# longer than the round trip measured before the calibration, and its IM column is
+# then wrong. With too few settle frames the loop does not reach the Strehl below.
+SETTLE_FRAMES = 6
+
 EXAMPLES = {
     "shwfs": REPO_ROOT / "examples" / "shwfs" / "shwfs_specula_soft_rtc_example.py",
     "pywfs": REPO_ROOT / "examples" / "pywfs" / "pywfs_specula_soft_rtc_example.py",
@@ -54,6 +59,7 @@ def test_specula_loop_converges_after_calibration(example, tmp_path, monkeypatch
     # Fewer averaged frames per poke keeps the runtime down; the simulation
     # is noise free, so the IM is unchanged.
     config["loop"]["num_iters_im"] = 2
+    config["loop"]["im_settle_frames"] = SETTLE_FRAMES
     streams = prefix_system_streams(config, f"t{os.getpid()}_{uuid.uuid4().hex[:6]}_")
     specula_param = read_yaml_file(str(module.PARAM_PATH))
     specula_param["main"]["root_dir"] = str(tmp_path / "specula")
@@ -133,6 +139,7 @@ def test_specula_loop_corrects_turbulence(example, tmp_path, monkeypatch):
     config = read_yaml_file(str(module.CONFIG_PATH))
     config["specula"]["use_atmosphere"] = True
     config["loop"]["num_iters_im"] = 2
+    config["loop"]["im_settle_frames"] = SETTLE_FRAMES
     streams = prefix_system_streams(config, f"t{os.getpid()}_{uuid.uuid4().hex[:6]}_")
     specula_param = read_yaml_file(str(module.PARAM_PATH))
     specula_param["main"]["root_dir"] = str(tmp_path / "specula")
