@@ -203,6 +203,8 @@ If you installed the `viewer` extra, the package exposes command-line tools for 
 	pyrtc-shm-monitor
 	pyshmem list        # clean up with: pyshmem unlink NAME ...
 
+See :doc:`gui_and_viewer` for the viewer's displays and the manager GUI.
+
 The performance benchmark entry point is also available after installation:
 
 .. code-block:: bash

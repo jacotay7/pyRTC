@@ -177,6 +177,55 @@ def test_viewer_starts_without_a_stream_and_connects_when_it_appears(qapp):
 
 
 @requires_qt6
+def test_viewer_plots_vectors_and_scalar_histories(qapp):
+    from pyrtc.scripts import viewer_core
+
+    vector = private_stream("qtvector", (5,), np.float32)
+    scalar = private_stream("qtscalar", (1,), np.float32)
+    vector.write(np.arange(5, dtype=np.float32))
+    scalar.write(np.array([0.25], dtype=np.float32))
+    window = viewer_core.MosaicViewerWindow([vector.name, scalar.name], 30, "row", 12.0)
+    try:
+        vector_panel, scalar_panel = window.panels[0], window.panels[1]
+        assert (vector_panel.display, scalar_panel.display) == ("line", "history")
+        np.testing.assert_array_equal(vector_panel.line.get_ydata(), np.arange(5))
+
+        scalar.write(np.array([0.75], dtype=np.float32))
+        scalar_panel.refresh()
+        scalar_panel.refresh(force_draw=True)  # an unchanged frame adds no point
+        np.testing.assert_array_equal(scalar_panel.line.get_ydata(), [0.25, 0.75])
+        assert scalar_panel.line.get_xdata()[-1] == 0
+        assert "0.25" in scalar_panel.min_label.text()
+
+        # The history of a vector is its RMS, and a bad frame leaves a gap.
+        vector_panel.set_display("history")
+        vector.write(np.full(5, -2.0, dtype=np.float32))
+        vector_panel.refresh()
+        vector.write(np.full(5, np.nan, dtype=np.float32))
+        vector_panel.refresh()
+        history = vector_panel.line.get_ydata()
+        assert history[1] == 2.0 and np.isnan(history[2])
+
+        # Old points leave the plot, and a producer with an earlier clock restarts it.
+        frame = np.ones((1, 5))
+        now = vector_panel._history[-1][0]
+        assert len(vector_panel._update_line(frame, now + 2 * vector_panel.HISTORY_SECONDS)) == 1
+        assert len(vector_panel._update_line(frame, now)) == 1
+
+        for display in ("image", "line", "history", "image"):
+            vector_panel.set_display(display)
+            for log_scale in (True, False):
+                vector_panel._toggle_log(log_scale)
+                window.toggle_theme()
+                window.toggle_all_colorbars()
+                vector_panel.canvas.draw()
+        assert vector_panel.image is not None
+    finally:
+        window.close()
+        _process_events(qapp)
+
+
+@requires_qt6
 @pytest.mark.parametrize("log_scale", [False, True])
 @pytest.mark.parametrize("limits", [(None, None), (-1.0, 1.0), (None, -5.0), (5.0, None)])
 def test_viewer_color_limits_stay_valid(qapp, log_scale, limits):

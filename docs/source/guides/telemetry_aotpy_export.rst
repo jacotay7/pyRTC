@@ -49,6 +49,26 @@ The equivalent CLI is:
 If the output path is omitted, the CLI writes a sibling FITS file named after
 the session directory.
 
+Read A Session Back
+-------------------
+
+A session is a directory with a ``session.json`` file and one directory of
+``.npy`` files per stream. ``load_telemetry_session`` returns it as a dictionary:
+
+.. code-block:: python
+
+	from pyrtc.telemetry import load_telemetry_session
+
+	session = load_telemetry_session(session_path)
+	session["signal"]["frames"]       # (frames, ...) array
+	session["signal"]["timestamps"]   # write time of each frame
+	session["signal"]["metadata"]     # shape, dtype, missed frames, ...
+	session["_session"]               # the contents of session.json
+
+Pass ``mmap_mode="r"`` for sessions larger than memory. ``telemetry.list_sessions()``
+returns the sessions under ``data_dir``, and ``telemetry.read_last_save()`` loads
+the one saved last.
+
 Continuous Recording (Ring Buffer)
 ----------------------------------
 
