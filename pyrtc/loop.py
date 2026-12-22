@@ -210,7 +210,7 @@ class Loop(Component):
         residual wavefront, from simulation or calibration). Gains are divided
         by them to compensate. Default: all 1.
     leaky_gain : float, optional
-        Leaky integrator gain. Default is 0.0.
+        Leak of ``leaky_integrator`` and ``pid_integrator``. Default is 0.0.
     predictor : dict, optional
         Predictive control for :meth:`predictive_integrator` (see
         :mod:`pyrtc.predictive`): ``type`` (``persistence``, ``ar_kalman``,
@@ -1792,6 +1792,12 @@ class Loop(Component):
     def pid_integrator_pol(self):
         """
         PID integrator using the pseudo-open loop slopes.
+
+        The error of each controlled mode is its command minus the one that
+        would cancel the pseudo open-loop disturbance, so P, I and D all act on
+        an error that goes to zero. With ``i_gain`` and ``d_gain`` at 0 this is
+        :meth:`standard_integrator_pol` with gain ``p_gain``. As there,
+        ``leaky_gain`` does not apply.
         """
         slopes = self._read_signal(out=self._signal_buffer)
         if slopes is None:
@@ -1801,9 +1807,9 @@ class Loop(Component):
         pol_slopes = pseudo_open_loop_slopes(
             slopes, self.f_im, correction.astype(self.f_im.dtype, copy=False)
         )
-        return self.pid_integrator(slopes=pol_slopes, correction=correction)
+        return self.pid_integrator(slopes=pol_slopes, correction=correction, pol=True)
 
-    def pid_integrator(self, slopes=None, correction=None):
+    def pid_integrator(self, slopes=None, correction=None, pol=False):
         """
         PID integrator.
 
@@ -1813,6 +1819,9 @@ class Loop(Component):
             Current slopes vector. If not provided, reads from shared memory.
         correction : numpy.ndarray, optional
             Current correction vector. If not provided, reads from shared memory.
+        pol : bool, optional
+            Whether ``slopes`` are pseudo open-loop slopes (see
+            :meth:`pid_integrator_pol`). Default is False.
         """
         if slopes is None:
             slopes = self._read_signal()
@@ -1823,6 +1832,12 @@ class Loop(Component):
 
         # Compute raw error term (numba accelerated)
         wf_error = comp_correction(cm=self.cm, slopes=slopes)
+        leak = self.leaky_gain
+        if pol:
+            # ``wf_error`` is the whole disturbance here, not what is left of it
+            # after the correction. Integrating it would ramp without bound.
+            wf_error = wf_error + correction
+            leak = 0.0
         derivative = wf_error - self.previous_wf_error
 
         # Apply low-pass filter to the derivative to reduce noise
@@ -1852,7 +1867,7 @@ class Loop(Component):
 
         # Get new correction vector from the control output
         new_correction = (
-            1 - self.leaky_gain
+            1 - leak
         ) * correction - control_output  # Negative control direction is convention for pyrtc
 
         # Remove anything in non-corrected modes (might be redundant)

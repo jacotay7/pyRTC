@@ -664,8 +664,8 @@ def test_pid_integrator_pol_matches_numpy_reference(im_dtype):
         slopes = rng.normal(size=num_signals).astype(np.float32)
         signal.write(slopes)
         sent = {}
-        loop.pid_integrator = lambda slopes, correction: sent.update(
-            slopes=slopes, correction=correction
+        loop.pid_integrator = lambda slopes, correction, pol: sent.update(
+            slopes=slopes, correction=correction, pol=pol
         )
 
         loop.pid_integrator_pol()
@@ -676,8 +676,67 @@ def test_pid_integrator_pol_matches_numpy_reference(im_dtype):
         assert sent["slopes"].dtype == np.float32
         np.testing.assert_allclose(sent["slopes"], expected, rtol=1e-4, atol=1e-4)
         np.testing.assert_array_equal(sent["correction"], command)
+        assert sent["pol"] is True
     finally:
         loop.close()
+
+
+def _run_static_disturbance(worker, frames=400, **conf):
+    """Close the loop on a fixed aberration; return ``(corrections, aberration)``."""
+    im = np.random.default_rng(5).normal(size=(12, 6)).astype(np.float32)
+    signal, wfc = private_stream("signal", (12,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(12, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.3,
+            "p_gain": 0.3,
+            "num_dropped_modes": 1,
+            **conf,
+        }
+    )
+    aberration = np.array([1.0, -0.5, 0.2, 0.0, 0.8, 0.0], dtype=np.float32)
+    corrections = []
+    try:
+        loop.im = im
+        loop.compute_cm()
+        for _ in range(frames):
+            signal.write(im @ (aberration + wfc.read()))
+            getattr(loop, worker)()
+            corrections.append(wfc.read().copy())
+    finally:
+        loop.close()
+    return np.array(corrections), aberration
+
+
+@pytest.mark.parametrize(
+    ("worker", "conf"),
+    [
+        ("standard_integrator", {}),
+        ("leaky_integrator", {}),
+        ("standard_integrator_pol", {}),
+        ("predictive_integrator", {}),
+        ("pid_integrator", {}),
+        ("pid_integrator", {"i_gain": 0.02, "d_gain": 0.05}),
+        ("pid_integrator_pol", {}),
+        ("pid_integrator_pol", {"leaky_gain": 0.01}),
+        ("pid_integrator_pol", {"i_gain": 0.02, "d_gain": 0.05}),
+    ],
+)
+def test_every_integrator_removes_a_static_aberration(worker, conf):
+    corrections, aberration = _run_static_disturbance(worker, **conf)
+    assert np.allclose(corrections[-1], -aberration, atol=1e-3)
+    assert np.abs(corrections).max() < 2.0  # and never ran away on the way there
+
+
+def test_pid_integrator_pol_with_equal_leak_and_gain_is_unchanged():
+    """``leaky_gain == p_gain`` was the one stable setting; its commands must not move."""
+    corrections, aberration = _run_static_disturbance("pid_integrator_pol", 30, leaky_gain=0.3)
+    expected = -aberration * (1 - 0.7 ** np.arange(1, 31))[:, None]
+    assert np.allclose(corrections, expected, atol=1e-5)
 
 
 def _streamed_loop(num_modes=3):
