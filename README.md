@@ -203,10 +203,17 @@ Verify the install:
 python -c "import pyrtc; print(pyrtc.__all__)"
 ```
 
-Validate a system config before launch:
+Run a simulated adaptive-optics loop, without hardware or a source checkout:
 
 ```bash
-pyrtc-validate-config examples/synthetic_shwfs/config.yaml
+pyrtc-demo
+```
+
+Write that system's config as a starting point for your own, and check it:
+
+```bash
+pyrtc-init my_system.yaml
+pyrtc-validate-config my_system.yaml
 ```
 
 Export a telemetry session into AOTPy once the optional dependency is installed:

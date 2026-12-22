@@ -136,6 +136,8 @@ aliases.
   and use fully scoped enums (`Qt.AlignmentFlag.AlignCenter`), which PyQt6
   requires. Without Qt the modules still import, with stand-in classes that
   raise `ImportError` when a window is built.
+  `pyrtc-demo` and `pyrtc-init` read `examples/synthetic_shwfs/config.yaml`,
+  which the wheel installs as a data file; do not copy it into the package.
 - `examples/` — runnable systems (start with `examples/synthetic_shwfs/`, no
   hardware needed). `benchmarks/` — perf smoke and benchmark scripts,
   run from a checkout. They are not in the wheel, so the two with a console

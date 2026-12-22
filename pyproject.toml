@@ -107,6 +107,8 @@ docs = [
 ]
 
 [project.scripts]
+pyrtc-demo = "pyrtc.scripts.demo:main"
+pyrtc-init = "pyrtc.scripts.demo:init_main"
 pyrtc-view = "pyrtc.scripts.view:main"
 pyrtc-shm-monitor = "pyrtc.scripts.shm_monitor:main"
 pyrtc-view-launch-all = "pyrtc.scripts.view_launch_all:main"
@@ -121,6 +123,10 @@ pyrtc-ao-loop-bench = "pyrtc.scripts.ao_loop_bench:main"
 
 [tool.setuptools.packages.find]
 include = ["pyrtc", "pyrtc.*"]
+
+# pyrtc-demo and pyrtc-init read this config from an installed wheel.
+[tool.setuptools.data-files]
+"share/pyrtc/examples/synthetic_shwfs" = ["examples/synthetic_shwfs/config.yaml"]
 
 [tool.ruff]
 line-length = 100
