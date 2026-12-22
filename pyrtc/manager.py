@@ -33,20 +33,51 @@ from pyrtc.utils import set_from_config, set_affinity_and_priority
 logger = get_logger(__name__)
 
 
+# A worker function that keeps failing logs its traceback once, then a line
+# this often (seconds).
+WORKER_FAILURE_LOG_INTERVAL = 10.0
+
+
 def work(obj, function_name, affinity):
-    """Run one component worker function in a loop until the component closes."""
+    """Run one component worker function in a loop until the component closes.
+
+    A call that raises is retried; the component's ``health_status()`` reports
+    it until a call succeeds.
+    """
     set_affinity_and_priority(function_name, affinity, getattr(obj, "realtime_priority", 0))
     work_function = obj._worker_call(function_name)
+    failing = False
+    last_logged = 0.0
     while obj.alive:
         if obj.running:
             try:
-                work_function()
-            except Exception:
+                if not work_function():
+                    continue
+                if failing:
+                    failing = False
+                    obj._failing_workers.pop(function_name, None)
+                    getattr(obj, "logger", logger).info(
+                        "Worker function '%s' works again", function_name
+                    )
+            except Exception as exc:
                 if not obj.alive:
                     # close() interrupted the call (e.g. a blocking read).
                     break
                 component_logger = getattr(obj, "logger", logger)
-                component_logger.exception("Worker function '%s' crashed", function_name)
+                count = obj._record_worker_failure(function_name, exc)
+                now = time.monotonic()
+                if not failing:
+                    component_logger.exception("Worker function '%s' failed", function_name)
+                    last_logged = now
+                elif now - last_logged >= WORKER_FAILURE_LOG_INTERVAL:
+                    component_logger.error(
+                        "Worker function '%s' failed %d times in a row: %s",
+                        function_name,
+                        count,
+                        exc,
+                    )
+                    last_logged = now
+                failing = True
                 time.sleep(0.05)
         else:
             time.sleep(1e-3)
@@ -236,6 +267,17 @@ class BaseComponentRuntime:
         self.last_error = str(message)
         self.last_failure_time = now
 
+    def _record_failing_workers(self, failing: dict) -> None:
+        """Mark the component degraded, or failed after ``heartbeat_timeout``."""
+
+        message = "; ".join(
+            f"{name} failed {entry['count']} times in a row: {entry['error']}"
+            for name, entry in failing.items()
+        )
+        since = min(entry["since"] for entry in failing.values())
+        too_long = time.time() - since >= self.heartbeat_timeout
+        self._record_problem(message, state="failed" if too_long else "degraded")
+
     def _set_stopped(self) -> None:
         self.state = "stopped"
         self.error = None
@@ -387,9 +429,33 @@ class SoftComponentRuntime(BaseComponentRuntime):
             raise
         self._set_stopped()
 
+    def restart(self, *, reason: str | None = None, rebuild: bool = False) -> None:
+        """Stop and start the component.
+
+        A component that has failed or was closed is constructed again, since
+        resuming the same object would not help it (a lost camera has to be
+        reopened). So is any other with ``rebuild``.
+        """
+
+        alive = bool(getattr(self.component, "alive", True))
+        if not (rebuild or self.state == "failed" or not alive):
+            super().restart(reason=reason)
+            return
+        self.restart_count += 1
+        if reason:
+            self.last_error = str(reason)
+        try:
+            self.close()
+        except Exception:
+            logger.warning(
+                "Failed to close %s before rebuilding it", self.section_name, exc_info=True
+            )
+            self.state = "stopped"
+        self.start()
+
     def refresh_health(self) -> str:
         if self.component is None:
-            if self.desired_running:
+            if self.desired_running and self.state != "failed":
                 self._record_problem("component not initialized", state="failed")
             return self.state
 
@@ -401,7 +467,11 @@ class SoftComponentRuntime(BaseComponentRuntime):
         if self.desired_running and not running:
             self._record_problem("component reported running=False", state="degraded")
             return self.state
-        if running:
+        health_status = getattr(self.component, "health_status", None)
+        failing = health_status()["failing"] if running and callable(health_status) else {}
+        if failing:
+            self._record_failing_workers(failing)
+        elif running:
             self._record_success()
         return self.state
 
@@ -455,6 +525,7 @@ class HardComponentRuntime(BaseComponentRuntime):
         self.configured_log_file = log_file
         self.launcher_cls = launcher_cls
         self.launcher = None
+        self._unresponsive_since = None
 
     def start(self) -> None:
         if self.state == "running":
@@ -553,7 +624,16 @@ class HardComponentRuntime(BaseComponentRuntime):
             health = self.launcher.health_check(timeout=self.rpc_timeout)
             last_contact = health.get("last_contact_time")
             state = health.get("state", self.state)
-            if state == "running":
+            failing = health.get("failing")
+            if not health.get("unresponsive"):
+                self._unresponsive_since = None
+            elif self._unresponsive_since is None:
+                self._unresponsive_since = time.time()
+            elif time.time() - self._unresponsive_since >= self.heartbeat_timeout:
+                state = "failed"
+            if failing:
+                self._record_failing_workers(failing)
+            elif state == "running":
                 self._record_success(timestamp=last_contact)
             else:
                 self._record_problem(health.get("error", "health check failed"), state=state)
@@ -1006,6 +1086,25 @@ class RTCManager:
                     continue
                 self._refresh_health_locked(supervise=True)
 
+    def _restart_runtime(self, runtime, *, reason: str | None) -> None:
+        """Restart one component, and rebuild those that hold on to it.
+
+        Components that name this one as their ``resource`` were given the
+        object; when a restart replaces it, they need the new one.
+        """
+
+        previous = getattr(runtime, "component", None)
+        runtime.restart(reason=reason)
+        component = getattr(runtime, "component", None)
+        if component is previous:
+            return
+        for user in self.runtimes.values():
+            if getattr(user, "resource_section", None) != runtime.section_name:
+                continue
+            user.shared_resource = component
+            if user.desired_running:
+                user.restart(reason=f"{runtime.section_name} was rebuilt", rebuild=True)
+
     def _maybe_restart_runtime(self, runtime) -> None:
         if not runtime.desired_running:
             return
@@ -1016,7 +1115,7 @@ class RTCManager:
         if runtime.restart_policy == "always" and runtime.state not in {"failed", "stopped"}:
             return
         try:
-            runtime.restart(reason=runtime.error)
+            self._restart_runtime(runtime, reason=runtime.error)
         except Exception as exc:
             runtime._record_problem(f"restart failed: {exc}", state="failed")
 
@@ -1243,7 +1342,7 @@ class RTCManager:
     def restart_component(self, section_name: str) -> None:
         with self._lock:
             runtime = self.runtimes[section_name]
-            runtime.restart(reason="manual restart")
+            self._restart_runtime(runtime, reason="manual restart")
             self._refresh_health_locked(supervise=False)
 
     def _status_payload(self) -> dict:
