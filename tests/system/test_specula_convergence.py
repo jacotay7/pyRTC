@@ -11,6 +11,7 @@ Streams get a per-test prefix so this can run next to other system tests.
 
 import importlib.util
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -25,11 +26,6 @@ from pyrtc.utils import read_yaml_file  # noqa: E402
 from testsupport import drain_in_flight_signal, prefix_system_streams
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-# Frames dropped after each calibration poke. On a loaded machine a frame can take
-# longer than the round trip measured before the calibration, and its IM column is
-# then wrong. With too few settle frames the loop does not reach the Strehl below.
-SETTLE_FRAMES = 6
-
 EXAMPLES = {
     "shwfs": REPO_ROOT / "examples" / "shwfs" / "shwfs_specula_soft_rtc_example.py",
     "pywfs": REPO_ROOT / "examples" / "pywfs" / "pywfs_specula_soft_rtc_example.py",
@@ -41,6 +37,34 @@ def _load_example(name: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _expose_after_commands(system):
+    """Make each WFS frame wait until the DM has applied the last command.
+
+    The simulator runs freely. On a loaded machine it can take several frames
+    before the DM thread gets to a calibration poke, more than the round trip
+    measured before, and that column of the IM is then wrong.
+    """
+    dm, context = system["dm"], system["sim"].context
+    commands = dm._stream_object("wfc")
+    applied = threading.Condition()
+    done = [commands.count]
+    send, capture = dm.send_to_hardware, context.capture_wfs
+
+    def send_to_hardware():
+        send()
+        with applied:
+            done[0] = dm._consumed_counts["wfc"]
+            applied.notify_all()
+
+    def capture_wfs():
+        count = commands.count
+        with applied:
+            applied.wait_for(lambda: done[0] >= count, timeout=1.0)
+        return capture()
+
+    dm.send_to_hardware, context.capture_wfs = send_to_hardware, capture_wfs
 
 
 def _mean_signal_rms(loop, samples: int = 10) -> float:
@@ -59,7 +83,6 @@ def test_specula_loop_converges_after_calibration(example, tmp_path, monkeypatch
     # Fewer averaged frames per poke keeps the runtime down; the simulation
     # is noise free, so the IM is unchanged.
     config["loop"]["num_iters_im"] = 2
-    config["loop"]["im_settle_frames"] = SETTLE_FRAMES
     streams = prefix_system_streams(config, f"t{os.getpid()}_{uuid.uuid4().hex[:6]}_")
     specula_param = read_yaml_file(str(module.PARAM_PATH))
     specula_param["main"]["root_dir"] = str(tmp_path / "specula")
@@ -72,6 +95,7 @@ def test_specula_loop_converges_after_calibration(example, tmp_path, monkeypatch
     clear_shms(streams)
     system = module.build_system(config, specula_param_file=param_file)
     try:
+        _expose_after_commands(system)
         module.start_system(system)
         module.prepare_loop(system)
         loop = system["loop"]
@@ -139,7 +163,6 @@ def test_specula_loop_corrects_turbulence(example, tmp_path, monkeypatch):
     config = read_yaml_file(str(module.CONFIG_PATH))
     config["specula"]["use_atmosphere"] = True
     config["loop"]["num_iters_im"] = 2
-    config["loop"]["im_settle_frames"] = SETTLE_FRAMES
     streams = prefix_system_streams(config, f"t{os.getpid()}_{uuid.uuid4().hex[:6]}_")
     specula_param = read_yaml_file(str(module.PARAM_PATH))
     specula_param["main"]["root_dir"] = str(tmp_path / "specula")
@@ -152,6 +175,7 @@ def test_specula_loop_corrects_turbulence(example, tmp_path, monkeypatch):
     clear_shms(streams)
     system = module.build_system(config, specula_param_file=param_file)
     try:
+        _expose_after_commands(system)
         module.start_system(system)
         module.prepare_loop(system)
         loop = system["loop"]
