@@ -366,7 +366,8 @@ class Loop(Component):
         ``tikhonov``.
     conditioning : float or None
         Optional target conditioning number used to truncate small singular
-        values when computing the control matrix.
+        values when computing the control matrix. ``None`` drops only modes
+        the sensor does not see at all; set it for a noisy IM.
     tikhonov_reg : float
         Tikhonov regularization strength used when ``cm_method`` is
         ``tikhonov``.
@@ -1371,7 +1372,7 @@ class Loop(Component):
                 np.array([], dtype=bool),
             )
 
-        singular_values = np.linalg.svd(matrix, compute_uv=False)
+        U, singular_values, Vh = np.linalg.svd(matrix, full_matrices=False)
         if singular_values.size == 0 or singular_values[0] <= 0:
             return (
                 np.zeros((num_modes, matrix.shape[0]), dtype=self.cm.dtype),
@@ -1379,8 +1380,20 @@ class Loop(Component):
                 np.zeros_like(singular_values, dtype=bool),
             )
 
-        U, singular_values, Vh = np.linalg.svd(matrix, full_matrices=False)
-        retained = singular_values > 0
+        # Rounding the IM to float32 perturbs its singular values by up to about
+        # eps * ||IM||_F. Smaller ones are modes the sensor does not see, and
+        # inverting them would multiply noise by a huge factor.
+        floor = np.finfo(np.float32).eps * np.linalg.norm(singular_values)
+        retained = singular_values > floor
+        unseen = int(np.count_nonzero(~retained))
+        if unseen:
+            getattr(self, "logger", logger).warning(
+                "The interaction matrix is rank deficient: left %s of %s singular values out of "
+                "the control matrix (below float32 rounding); the sensor does not see those "
+                "combinations of modes",
+                unseen,
+                singular_values.size,
+            )
         if conditioning is not None:
             retained &= singular_values >= (singular_values[0] / conditioning)
 
@@ -1411,7 +1424,8 @@ class Loop(Component):
             the configured ``num_dropped_modes``.
         conditioning : float, optional
             Optional target conditioning number. Singular values below
-            ``max(s) / conditioning`` are discarded.
+            ``max(s) / conditioning`` are discarded. Values below the rounding
+            error of a float32 IM are always discarded, with a warning.
         tikhonov_reg : float, optional
             Tikhonov regularization strength used when ``method`` is
             ``tikhonov``. Defaults to the configured ``tikhonov_reg``.
