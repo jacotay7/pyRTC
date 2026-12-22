@@ -232,6 +232,71 @@ def test_loop_compute_cm_zero_matrix_without_failure():
     assert loop.last_singular_values.size == 3
 
 
+def _blind_im(kind, num_signals=20, num_modes=6):
+    im = np.random.default_rng(0).normal(size=(num_signals, num_modes))
+    if kind == "duplicate":
+        im[:, 5] = im[:, 4]
+    else:  # piston on a zonal basis: pushing every actuator gives no signal
+        im -= im.mean(axis=1, keepdims=True)
+    return im.astype(np.float32)
+
+
+@pytest.mark.parametrize("method", ["svd", "tikhonov"])
+@pytest.mark.parametrize("kind", ["duplicate", "piston"])
+def test_control_matrix_ignores_modes_the_sensor_does_not_see(kind, method, caplog):
+    loop = _streamed_loop(num_modes=6)
+    loop.num_dropped_modes = 0
+    loop.conditioning = None
+    loop.im = _blind_im(kind)
+    loop.cm = np.zeros((6, 20), dtype=np.float32)
+    try:
+        loop.compute_cm(method=method, conditioning=None, tikhonov_reg=0.0)
+        expected = np.linalg.pinv(loop.im.astype(np.float64), rcond=1e-5)
+        assert np.allclose(loop.cm, expected, atol=1e-5)
+        assert int(np.count_nonzero(~loop.last_retained_singular_mask)) == 1
+        assert "left 1 of 6 singular values out" in caplog.text
+    finally:
+        loop.close()
+
+
+def test_loop_stays_bounded_with_an_unseen_mode():
+    """Closed loop on a piston-blind sensor with noise: piston must not run away."""
+    true_im = _blind_im("piston")
+    signal, wfc = private_stream("signal", (20,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(20, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "gain": 0.3,
+            "functions": [],
+        }
+    )
+    rng = np.random.default_rng(1)
+    aberration = np.array([0.5, -0.3, 0.1, 0.2, -0.4, 0.3])
+    try:
+        loop.im = true_im
+        loop.compute_cm()
+        for _ in range(200):
+            residual = true_im @ (aberration + wfc.read()) + rng.normal(0, 1e-3, 20)
+            signal.write(residual.astype(np.float32))
+            loop.standard_integrator()
+        seen = aberration - aberration.mean()
+        assert np.allclose(wfc.read(), -seen, atol=0.01)
+    finally:
+        loop.close()
+
+
+def test_a_poorly_conditioned_but_seen_mode_is_kept(caplog):
+    u, _, vt = np.linalg.svd(np.random.default_rng(0).normal(size=(2000, 50)), full_matrices=False)
+    loop = bare_component(loop_mod.Loop)
+    loop.cm = np.zeros((50, 2000), dtype=np.float32)
+    im = ((u * np.geomspace(1.0, 1e-4, 50)) @ vt).astype(np.float32)
+    _, _, retained = loop._compute_inverse_from_svd(im, "svd", None, 0.0)
+    assert retained.all() and "rank deficient" not in caplog.text
+
+
 def test_conditioning_suggestion_tracks_knee():
     singular_values = np.array([1.0, 0.5, 0.25, 0.125, 1e-3, 5e-4], dtype=np.float64)
 
