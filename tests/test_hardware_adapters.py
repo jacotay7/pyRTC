@@ -368,7 +368,7 @@ def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
         def get_next_image(self, timeout=5):
             # Spinnaker hands over the row-major (Height, Width) buffer.
             data = hot_pixel_frame().tobytes()
-            return types.SimpleNamespace(get_image_data=lambda: data)
+            return types.SimpleNamespace(get_image_data=lambda: data, release=lambda: None)
 
     class _CameraList:
         @staticmethod
@@ -395,6 +395,83 @@ def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
         short = np.asarray(camera._stream_object("psf_short").read())
         assert short.shape == ORIENTATION_FRAME_SHAPE
         assert np.unravel_index(np.argmax(short), short.shape) == ORIENTATION_HOT_PIXEL
+    finally:
+        camera.close()
+
+
+def test_spinnaker_frame_formats_timeout_and_release(monkeypatch):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.science_camera"), "create_stream", private_stream
+    )
+    nodes, released = {}, []
+    current = {"buffer": None}
+
+    class _Nodes:
+        def __getattr__(self, name):
+            def _set(value, verify=False):
+                nodes[name] = value
+
+            return types.SimpleNamespace(set_node_value=_set, set_node_value_from_str=_set)
+
+    class _Camera:
+        camera_nodes = _Nodes()
+
+        def init_cam(self):
+            pass
+
+        begin_acquisition = end_acquisition = deinit_cam = release = init_cam
+
+        def get_next_image(self, timeout=None):
+            if current["buffer"] is None:
+                return None  # what rotpy returns on a timeout
+            return types.SimpleNamespace(
+                get_image_data=lambda: bytearray(current["buffer"]),
+                release=lambda: released.append(True),
+            )
+
+    class _CameraList:
+        @staticmethod
+        def create_from_system(system, update_cams=True, update_interfaces=True):
+            return types.SimpleNamespace(create_camera_by_index=lambda index: _Camera())
+
+    monkeypatch.setitem(sys.modules, "rotpy.camera", types.SimpleNamespace(CameraList=_CameraList))
+    monkeypatch.setitem(sys.modules, "rotpy.system", types.SimpleNamespace(SpinSystem=object))
+    sys.modules.pop("pyrtc.hardware.spinnaker_science_cam", None)
+    module = importlib.import_module("pyrtc.hardware.spinnaker_science_cam")
+    camera = module.SpinnakerScienceCamera(
+        {
+            "name": "psf",
+            "index": 0,
+            "width": 4,
+            "height": 3,
+            "dark_count": 1,
+            "integration": 1,
+            "bit_depth": 12,
+            "binning": 2,
+            "functions": [],
+        }
+    )
+    try:
+        assert nodes["PixelFormat"] == "Mono12"
+        assert nodes["BinningHorizontal"] == nodes["BinningVertical"] == 2
+
+        for count, dtype in enumerate((np.uint8, np.uint16), start=1):
+            frame = np.arange(12, dtype=dtype).reshape(3, 4)
+            current["buffer"] = frame.tobytes()
+            camera.expose()
+            np.testing.assert_array_equal(camera.data, frame)
+            assert camera.data.dtype == np.uint16
+            assert len(released) == count
+
+        current["buffer"] = bytes(18)  # 12-bit packed
+        with pytest.raises(ValueError, match="18 bytes"):
+            camera.expose()
+        assert len(released) == 3
+        current["buffer"] = None
+        with pytest.raises(TimeoutError, match="no frame"):
+            camera.expose()
     finally:
         camera.close()
 

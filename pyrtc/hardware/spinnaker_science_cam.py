@@ -18,6 +18,9 @@ from rotpy.system import SpinSystem
 
 logger = get_logger(__name__)
 
+# Seconds to wait for the next frame.
+FRAME_TIMEOUT = 5
+
 
 class SpinnakerScienceCamera(ScienceCamera):
     """Science-camera wrapper for cameras exposed through ``rotpy``.
@@ -53,7 +56,6 @@ class SpinnakerScienceCamera(ScienceCamera):
             self.index = conf["index"]
             self.camera = cameras.create_camera_by_index(self.index)
             self.camera.init_cam()
-            self.dtype = np.uint16
 
             if "bit_depth" in conf:
                 self.set_bit_depth(conf["bit_depth"])
@@ -121,6 +123,8 @@ class SpinnakerScienceCamera(ScienceCamera):
         try:
             check_live_setting(self, "the binning")
             super().set_binning(binning)
+            self.camera.camera_nodes.BinningHorizontal.set_node_value(int(self.binning))
+            self.camera.camera_nodes.BinningVertical.set_node_value(int(self.binning))
             self.logger.info("Applied Spinnaker binning=%s", self.binning)
         except Exception:
             self.logger.exception("Failed to apply Spinnaker binning=%s", binning)
@@ -152,10 +156,9 @@ class SpinnakerScienceCamera(ScienceCamera):
         try:
             check_live_setting(self, "the bit depth")
             super().set_bit_depth(bit_depth)
-            if self.bit_depth == 8:
-                self.camera.camera_nodes.PixelFormat.set_node_value_from_str("Mono8", verify=True)
-            elif self.bit_depth == 16:
-                self.camera.camera_nodes.PixelFormat.set_node_value_from_str("Mono16", verify=True)
+            self.camera.camera_nodes.PixelFormat.set_node_value_from_str(
+                f"Mono{int(self.bit_depth)}", verify=True
+            )
             self.logger.info("Applied Spinnaker bit_depth=%s", self.bit_depth)
         except Exception:
             self.logger.exception("Failed to apply Spinnaker bit_depth=%s", bit_depth)
@@ -163,11 +166,31 @@ class SpinnakerScienceCamera(ScienceCamera):
 
         return
 
+    def _to_frame(self, buffer):
+        """Return the row-major (Height, Width) buffer as a uint16 [y, x] frame."""
+
+        num_pixels = int(np.prod(self.image_shape))
+        for dtype in (np.uint8, np.uint16):
+            if len(buffer) == num_pixels * np.dtype(dtype).itemsize:
+                return (
+                    np.frombuffer(buffer, dtype=dtype).reshape(self.image_shape).astype(np.uint16)
+                )
+        raise ValueError(
+            f"Spinnaker frame has {len(buffer)} bytes; expected (height, width) = "
+            f"{self.image_shape} in an unpacked 8-bit or 16-bit mono format"
+        )
+
     def expose(self):
 
-        self.img = self.camera.get_next_image(timeout=5)
-        # The buffer is row-major (Height, Width), pyrtc's [y, x] image shape.
-        self.data = np.ndarray(self.image_shape, buffer=self.img.get_image_data(), dtype=np.uint16)
+        image = self.camera.get_next_image(timeout=FRAME_TIMEOUT)
+        if image is None:
+            raise TimeoutError(f"Spinnaker camera {self.index}: no frame in {FRAME_TIMEOUT} s")
+        try:
+            buffer = image.get_image_data()  # a copy
+        finally:
+            # The camera cannot reuse the buffer, or stop, until it is released.
+            image.release()
+        self.data = self._to_frame(buffer)
         super().expose()
 
         return
