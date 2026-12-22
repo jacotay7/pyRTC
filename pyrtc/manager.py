@@ -7,6 +7,7 @@ import dataclasses
 from dataclasses import dataclass
 import inspect
 import os
+import re
 import signal
 import socket
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from pyrtc.config_runtime import stream_alias_map, sync_runtime_config
 from pyrtc.component_loading import (
+    canonical_pyrtc_module_name,
     import_symbol as _import_symbol,
     import_symbol_from_file as _import_symbol_from_file,
 )
@@ -63,7 +65,15 @@ def build_component_runtime_config(system_conf: dict, section_name: str) -> dict
     return conf
 
 
-def launch_component(component, conf_key, start=True):
+def launch_component(component=None, conf_key=None, start=True):
+    """Run one component in this process, controlled over RPC (hard RTC).
+
+    Reads the config file and port from the command line. Without arguments,
+    ``--section`` names the config section to run and the config gives its
+    class; the manager starts its hard-RTC children this way. A script for one
+    class can pass the class and its section instead.
+    """
+
     from pyrtc.config_schema import read_system_config
 
     # Create argument parser
@@ -72,13 +82,20 @@ def launch_component(component, conf_key, start=True):
     # Add command-line argument for the config file
     parser.add_argument("-c", "--config", required=True, help="Path to the config file")
     parser.add_argument("-p", "--port", required=True, help="Port for communication")
+    if conf_key is None:
+        parser.add_argument("-s", "--section", required=True, help="Config section to run")
     add_logging_cli_args(parser)
 
     # Parse command-line arguments
     args = parser.parse_args()
+    conf_key = conf_key or args.section
     configure_logging_from_args(args, app_name=f"pyrtc-{conf_key}", component_name=conf_key)
 
     system_conf = read_system_config(args.config)
+    if component is None:
+        if conf_key not in system_conf:
+            parser.error(f"{args.config} has no section '{conf_key}'")
+        component = RTCManager(system_conf)._resolve_component_class(conf_key)
     conf = build_component_runtime_config(system_conf, conf_key)
 
     set_affinity_and_priority(
@@ -108,6 +125,13 @@ def launch_component(component, conf_key, start=True):
         close = getattr(obj, "close", None)
         if callable(close):
             close()
+
+
+def launch_section():
+    """Entry point of a hard-RTC child process (``pyrtc-component``)."""
+
+    # The launcher starts the component once it is connected.
+    launch_component(start=False)
 
 
 DEFAULT_COMPONENT_ORDER = ("modulator", "wfc", "wfs", "slopes", "loop", "psf", "telemetry")
@@ -438,6 +462,7 @@ class HardComponentRuntime(BaseComponentRuntime):
         log_dir: str | None = None,
         log_file: str | None = None,
         launcher_cls=HardwareLauncher,
+        run_script=True,
     ) -> None:
         super().__init__(
             section_name=section_name,
@@ -447,6 +472,8 @@ class HardComponentRuntime(BaseComponentRuntime):
             heartbeat_timeout=heartbeat_timeout,
         )
         self.script_path = script_path
+        # False: run the section's class from the config, not the script.
+        self.run_script = bool(run_script)
         self.config_path = config_path
         self.port = port
         self.rpc_timeout = float(rpc_timeout)
@@ -467,6 +494,8 @@ class HardComponentRuntime(BaseComponentRuntime):
                     self.script_path, self.config_path, self.port, timeout=self.rpc_timeout
                 )
                 self.launcher.launch_timeout = self.launch_timeout
+                if not self.run_script:
+                    self.launcher.section = self.section_name
                 _apply_runtime_logging_environment(
                     log_dir=self.log_dir, log_file=self.configured_log_file
                 )
@@ -822,6 +851,25 @@ class RTCManager:
             raise ValueError(f"Unable to determine script path for section '{section_name}'")
         return source_file
 
+    def _runs_own_script(self, section_name: str) -> bool:
+        """Whether ``manager.component_files`` names a script to run as the child.
+
+        That is a file outside pyrtc with a ``__main__`` block of its own. For
+        anything else the child constructs the section's class itself.
+        """
+
+        script = self.config.get("manager", {}).get("component_files", {}).get(section_name)
+        if script is None:
+            return False
+        path = Path(script).expanduser().resolve()
+        if canonical_pyrtc_module_name(path) is not None:
+            return False
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            return True  # let the child report it
+        return re.search(r"^if __name__\s*==", source, re.MULTILINE) is not None
+
     def _resolve_component_mode(self, section_name: str) -> str:
         manager_conf = self.config.get("manager", {})
         component_modes = manager_conf.get("component_modes", {})
@@ -971,6 +1019,7 @@ class RTCManager:
                     log_dir=manager_log_dir,
                     log_file=manager_log_file,
                     launcher_cls=self.launcher_cls,
+                    run_script=self._runs_own_script(section_name),
                 )
             self.runtimes[section_name] = runtime
 

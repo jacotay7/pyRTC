@@ -214,9 +214,15 @@ class HardwareLauncher:
     ready within :attr:`launch_timeout` seconds.
     """
 
+    # Runs the config section named by ``--section``; see launch_component.
+    SECTION_COMMAND = "from pyrtc.manager import launch_section; launch_section()"
+
     def __init__(self, hardware_file, config_file, port, timeout=None, raise_errors=False) -> None:
         self.hardware_file = hardware_file
         self.command = [sys.executable, hardware_file, "-c", f"{config_file}", "-p", f"{port}"]
+        #: Config section to run. When set, the child constructs that section's
+        #: class from the config instead of running ``hardware_file`` as a script.
+        self.section = None
         self.running = False
         self.process = None
         self.process_socket = None
@@ -271,11 +277,17 @@ class HardwareLauncher:
                     child_env["PYTHONPATH"] = f"{pythonpath_root}{os.pathsep}{existing_pythonpath}"
                 else:
                     child_env["PYTHONPATH"] = pythonpath_root
+            command = self.command
+            if self.section is not None:
+                command = [command[0], "-c", self.SECTION_COMMAND, "-s", self.section, *command[2:]]
+                # The config may name classes only this process's path finds
+                # (modules next to the user's script); the child reads it too.
+                child_env["PYTHONPATH"] = os.pathsep.join(path or os.getcwd() for path in sys.path)
             token = secrets.token_hex(16)
             child_env[PYRTC_RPC_TOKEN_ENV] = token
             # stdout is inherited, not piped: nobody reads a pipe, and a child
             # that filled it (SDK banners, prints) would block for good.
-            self.process = Popen(self.command, stdin=DEVNULL, env=child_env)
+            self.process = Popen(command, stdin=DEVNULL, env=child_env)
             self.last_launch_time = time.time()
             self.last_error = None
             try:
@@ -588,7 +600,9 @@ class Listener:
         token = os.environ.pop(PYRTC_RPC_TOKEN_ENV, None)
         server_socket = bind_socket(self.host, self.port)
         server_socket.listen()
-        logger.info("%s: awaiting RTC connection", hardware.name)
+        logger.info(
+            "%s: awaiting RTC connection", getattr(hardware, "name", type(hardware).__name__)
+        )
         # Connect to the RTC process that spawned you
         self._reader = _JsonReader()
         while True:

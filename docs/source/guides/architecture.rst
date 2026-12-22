@@ -74,6 +74,8 @@ In this mode ``manager.get_component(name)`` returns a ``HardwareLauncher`` that
    loop.set_property("gain", 0.3)
    loop.run("compute_im", timeout=120.0)
 
+Any component class can run this way: the child process constructs the section's class from the config, so an adapter needs no code of its own for it. ``manager.component_files`` may name a script of yours to run instead; it needs a ``__main__`` block, usually one line, ``launch_component(MyWFS, "wfs")``. To run one component by hand, for example under a debugger, use ``pyrtc-component -s wfs -c config.yaml -p 5601``.
+
 Each request is bounded by ``manager.rpc_timeout`` (0.25 s by default), so give calls that take longer their own ``timeout``. The child handles one request at a time: a call that timed out keeps running there, and further requests time out until it ends. Arguments and results travel as JSON; NumPy arrays become lists, and setting an array property restores its dtype.
 
 Starting a component waits for its child process, up to ``manager.launch_timeout`` (120 s), and raises if the child exits first. Stopping it waits until the child has closed its component and exited; a child that does not answer is terminated, then killed. A port set under ``manager.ports`` must be free: the child does not move to another one.
