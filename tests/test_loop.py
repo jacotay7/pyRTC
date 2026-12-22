@@ -475,6 +475,54 @@ def test_hadamard_im_is_less_noisy_than_push_pull_at_equal_frames():
     assert h_error < 0.5 * pp_error
 
 
+def _cacofoni_loop(true_im, **options):
+    loop, state = _synchronous_loop(true_im, method="cacofoni", num_iters_im=600, **options)
+    loop.im_min_frequency = loop.im_max_frequency = loop.im_transfer_function = None
+    loop.im_frequency_spacing = 2
+    loop.im_closed_loop_gain = 0.0
+    loop.num_active_modes = loop.num_modes
+    loop.cm = np.zeros(true_im.shape[::-1])
+    loop._correction_limits = None
+    loop.im_round_trip_check = False
+    return loop, state
+
+
+def test_cacofoni_im_open_then_closed_loop():
+    true_im = _true_im(num_signals=20, num_modes=6)
+    loop, _ = _cacofoni_loop(true_im)
+
+    loop.cacofoni_im()
+    np.testing.assert_allclose(loop.im, true_im, atol=0.01 * np.abs(true_im).max())
+    assert loop.last_cacofoni.delay_frames == pytest.approx(0, abs=0.02)
+
+    # Closed loop needs a control matrix, and must not integrate the modulation.
+    loop.im_closed_loop_gain = 0.2
+    with pytest.raises(ValueError, match="needs a control matrix"):
+        loop.cacofoni_im()
+    loop.cm = np.linalg.pinv(loop.im)
+    loop.im = np.zeros_like(loop.im)
+    loop.cacofoni_im()
+    np.testing.assert_allclose(loop.im, true_im, atol=0.01 * np.abs(true_im).max())
+
+
+def test_cacofoni_im_names_the_settings_when_the_comb_does_not_fit():
+    loop, _ = _cacofoni_loop(_true_im(num_signals=20, num_modes=6))
+    loop.num_iters_im = 40
+    with pytest.raises(ValueError, match="use at least .* frames .*num_iters_im=40"):
+        loop.cacofoni_im()
+
+
+def test_measure_transfer_function_of_a_fast_corrector_is_flat(tmp_path):
+    loop, state = _cacofoni_loop(_true_im(num_signals=20, num_modes=6))
+    table = loop.measure_transfer_function(mode=2, filename=str(tmp_path / "h.npy"))
+
+    np.testing.assert_allclose(table[:, 1], 1.0, atol=0.01)
+    np.testing.assert_allclose(table[:, 2], 0.0, atol=0.02)
+    np.testing.assert_array_equal(state["command"], 0.0)  # flattened
+    np.testing.assert_array_equal(np.load(tmp_path / "h.npy"), table)
+    assert loop.im_transfer_function is table
+
+
 def test_compute_im_dispatches_hadamard_and_rejects_unknown_methods(monkeypatch):
     true_im = _true_im()
     loop, _ = _synchronous_loop(true_im, method="Hadamard")

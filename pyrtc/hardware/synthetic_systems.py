@@ -89,6 +89,10 @@ class SyntheticSHWFS(WavefrontSensor):
     ``wfc`` shared-memory stream, combines it with a deterministic modal
     disturbance, and renders a spot grid that can be consumed by the normal
     ``SlopesProcess`` SHWFS pipeline.
+
+    ``dm_time_constant_s`` makes the simulated corrector approach each command
+    with a first-order lag, like the slow open-loop response of some adaptive
+    secondary mirrors. The default, 0, applies commands at once.
     """
 
     EXTRA_CONFIG_KEYS = (
@@ -107,6 +111,7 @@ class SyntheticSHWFS(WavefrontSensor):
         "sub_ap_offset_y",
         "seed",
         "num_modes",
+        "dm_time_constant_s",
     )
 
     def __init__(self, conf):
@@ -131,6 +136,7 @@ class SyntheticSHWFS(WavefrontSensor):
         self.sub_ap_offset_x = int(set_from_config(conf, "sub_ap_offset_x", 0))
         self.sub_ap_offset_y = int(set_from_config(conf, "sub_ap_offset_y", 0))
         self.seed = int(set_from_config(conf, "seed", 7))
+        self.dm_time_constant_s = float(_numeric_from_config(conf, "dm_time_constant_s", 0.0))
 
         self.num_regions = min(
             (self.image_shape[0] - self.sub_ap_offset_y) // self.sub_ap_spacing,
@@ -164,6 +170,7 @@ class SyntheticSHWFS(WavefrontSensor):
         self.local_grid_x, self.local_grid_y = np.meshgrid(self.local_coords, self.local_coords)
         self.start_time = time.perf_counter()
         self.last_expose_time = self.start_time
+        self._dm_time = self.start_time
         self.frame_counter = 0
         self.last_modal_disturbance = np.zeros(self.num_modes, dtype=np.float32)
         self.last_slope_signal = np.zeros(self.signal_size, dtype=np.float32)
@@ -217,6 +224,16 @@ class SyntheticSHWFS(WavefrontSensor):
             padded[: correction.size] = correction
             return padded
         return correction[: self.num_modes].astype(np.float32, copy=False)
+
+    def _apply_dm_lag(self, command):
+        """Move the corrector towards ``command`` for the time since the last frame."""
+
+        if self.dm_time_constant_s <= 0.0:
+            return command
+        now = time.perf_counter()
+        moved = np.float32(1.0 - np.exp((self._dm_time - now) / self.dm_time_constant_s))
+        self._dm_time = now
+        return self.last_correction + moved * (command - self.last_correction)
 
     def _render_spot_grid(self, slopes_2d):
         image = np.full(self.image_shape, self.background_level, dtype=np.float32)
@@ -272,7 +289,7 @@ class SyntheticSHWFS(WavefrontSensor):
         self._sleep_for_frame_rate()
         elapsed_seconds = time.perf_counter() - self.start_time
         modal_disturbance = self._modal_disturbance(elapsed_seconds)
-        correction = self._current_correction()
+        correction = self._apply_dm_lag(self._current_correction())
         slope_signal = self.response_matrix @ (modal_disturbance - correction)
         slopes_2d = slope_signal.reshape(self.signal_2d_shape)
 
