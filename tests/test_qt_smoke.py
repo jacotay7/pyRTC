@@ -255,3 +255,23 @@ def test_graph_node_shows_safety_alerts(qapp):
     )
     assert calm.state_item.text() == "RUNNING"
     assert calm.toolTip() == ""
+
+
+@requires_qt6
+def test_load_dialog_uses_the_mode_in_the_file(qapp, tmp_path, monkeypatch):
+    from pyrtc.gui import main_window
+
+    path = tmp_path / "config.yaml"
+    text = SYNTHETIC_CONFIG_PATH.read_text(encoding="utf-8")
+    path.write_text(text.replace("mode: soft-rtc", "mode: hard-rtc"), encoding="utf-8")
+    monkeypatch.setattr(
+        main_window.QFileDialog, "getOpenFileName", staticmethod(lambda *_args: (str(path), ""))
+    )
+    window = main_window.ManagerMainWindow(refresh_ms=60_000)
+    try:
+        window.open_config_dialog()
+        assert window.adapter.selected_mode() == "hard-rtc"
+        assert window.mode_selector.currentData() == "hard-rtc"
+    finally:
+        window.close()
+        _process_events(qapp)

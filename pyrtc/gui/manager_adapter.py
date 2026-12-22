@@ -7,6 +7,8 @@ import importlib
 import importlib.util
 import inspect
 from pathlib import Path
+import re
+import shutil
 import subprocess
 from typing import Any
 import yaml
@@ -19,7 +21,7 @@ from pyrtc.component_descriptors import (
     list_component_sections,
 )
 from pyrtc.config_runtime import stream_alias_map
-from pyrtc.config_schema import read_system_config
+from pyrtc.config_schema import read_system_config, rebase_relative_paths
 from pyrtc.logging_utils import get_logger
 
 from .models import GraphEdgeModel, GraphNodeModel, GraphSnapshot
@@ -275,6 +277,7 @@ class ManagerAdapter:
         self.manager: RTCManager | None = None
         self.config: dict[str, Any] | None = None
         self.config_path: str | None = None
+        self.backup_path: str | None = None
         self._last_status: dict[str, Any] | None = None
 
     def is_loaded(self) -> bool:
@@ -318,6 +321,7 @@ class ManagerAdapter:
         manager = self.ensure_manager()
         if manager.state in {"running", "degraded", "failed", "starting", "stopping"}:
             raise RuntimeError("Stop the system before changing manager mode")
+        self.config["manager"] = {**self.config.get("manager", {}), "mode": mode}
         self._replace_manager(
             RTCManager.from_config(self.config, config_path=self.config_path, mode=mode)
         )
@@ -353,15 +357,36 @@ class ManagerAdapter:
             logger.exception("Failed to close the RTC manager")
 
     def save_config(self, path: str | None = None) -> str:
+        """Write the config as YAML and return its path.
+
+        Relative paths in the config keep pointing at the same files when it
+        is saved to another directory. YAML comments are not kept, so a file
+        that has some is first copied to ``<name>.bak`` (``backup_path``).
+        """
+
         if not self.config:
             raise RuntimeError("No config is loaded")
         destination = path or self.config_path
         if not destination:
             raise RuntimeError("No destination path is available")
-        resolved = str(Path(destination).expanduser().resolve())
-        Path(resolved).write_text(yaml.safe_dump(self.config, sort_keys=False), encoding="utf-8")
-        self.config_path = resolved
-        return resolved
+        target = Path(destination).expanduser().resolve()
+        if self.config_path:
+            self.config = rebase_relative_paths(
+                self.config, Path(self.config_path).parent, target.parent
+            )
+        self.backup_path = None
+        if target.exists() and re.search(
+            r"(^|\s)#", target.read_text(encoding="utf-8", errors="replace")
+        ):
+            backup = target.with_name(target.name + ".bak")
+            shutil.copy2(target, backup)
+            self.backup_path = str(backup)
+        target.write_text(yaml.safe_dump(self.config, sort_keys=False), encoding="utf-8")
+        moved = self.config_path != str(target)
+        self.config_path = str(target)
+        if moved and self.manager is not None and not self.manager.runtimes:
+            self._rebuild_manager()
+        return self.config_path
 
     def get_component_position(
         self, section_name: str, *, default_index: int | None = None
@@ -658,7 +683,9 @@ class ManagerAdapter:
 
     def validate(self) -> dict[str, Any]:
         manager = self.ensure_manager()
-        self.config = manager.validate()
+        # The manager keeps the normalized copy, with absolute paths. The config
+        # the user edits and saves stays as written.
+        manager.validate()
         self._last_status = manager.status()
         return self.config
 
