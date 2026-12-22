@@ -36,28 +36,14 @@ def downsample_int32_image_jit(image, N):
     - N: int, downsampling factor
 
     Returns:
-    - downsampled_image: 2D NumPy array of int32 with shape (H//N, W//N)
+    - downsampled_image: 2D NumPy array of int32 with shape (H//N, W//N);
+      rows and columns that do not fill a block are dropped
     """
     H, W = image.shape
 
-    # Calculate padding sizes if H or W is not divisible by N
-    pad_H = (-H) % N
-    pad_W = (-W) % N
-
-    # Pad the image if necessary to make dimensions divisible by N
-    if pad_H > 0 or pad_W > 0:
-        # Create a new array with zeros
-        H_padded = H + pad_H
-        W_padded = W + pad_W
-        image_padded = np.zeros((H_padded, W_padded), dtype=np.int32)
-        image_padded[:H, :W] = image
-    else:
-        image_padded = image
-        H_padded, W_padded = H, W
-
     # Initialize the output array
-    out_H = H_padded // N
-    out_W = W_padded // N
+    out_H = H // N
+    out_W = W // N
     downsampled_image = np.zeros((out_H, out_W), dtype=np.int32)
 
     # Loop over the output array indices with Numba's parallel loops
@@ -67,7 +53,7 @@ def downsample_int32_image_jit(image, N):
             sum_block = 0
             for di in range(N):
                 for dj in range(N):
-                    sum_block += image_padded[i * N + di, j * N + dj]
+                    sum_block += image[i * N + di, j * N + dj]
             # Compute the mean
             mean_value = sum_block / (N * N)
             # Round and cast to int32
@@ -258,6 +244,11 @@ class WavefrontSensor(Component):
             self.image_raw_dtype = np.uint16
             self.image_dtype = np.int32
             self.image_shape = [self.height, self.width]
+            if self.downsample_factor > min(self.image_shape):
+                raise ValueError(
+                    f"downsample_factor {self.downsample_factor} is larger than the "
+                    f"(height, width) = {tuple(self.image_shape)} frame"
+                )
             if self.downsample_factor > 0:
                 self.image_shape[0] = self.image_shape[0] // self.downsample_factor
                 self.image_shape[1] = self.image_shape[1] // self.downsample_factor

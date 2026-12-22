@@ -40,7 +40,7 @@ class XIMEAWFS(WavefrontSensor):
         try:
             super().__init__(conf)
             self.cam = xiapi.Camera()
-            self.cam.open_device_by("XI_OPEN_BY_SN", conf["serial"])
+            self.cam.open_device_by("XI_OPEN_BY_SN", str(conf["serial"]))
 
             self.downsampled_image = None
             if "bit_depth" in conf:
@@ -90,8 +90,8 @@ class XIMEAWFS(WavefrontSensor):
     def set_binning(self, binning):
         try:
             super().set_binning(binning)
-            if self.binning == 2:
-                self.cam.set_param("downsampling", "XI_DWN_2x2")
+            if self.binning > 1:
+                self.cam.set_param("downsampling", f"XI_DWN_{self.binning}x{self.binning}")
             self.logger.info("Applied XIMEA binning=%s", self.binning)
         except Exception:
             self.logger.exception("Failed to apply XIMEA binning=%s", binning)

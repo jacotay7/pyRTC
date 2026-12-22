@@ -63,6 +63,23 @@ def test_wavefront_sensor_basic(monkeypatch, tmp_path):
     assert rot.shape == (8, 8)
 
 
+def test_downsampling_drops_incomplete_blocks(monkeypatch):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(wfs_mod, "create_stream", private_stream)
+    conf = {"name": "w", "width": 11, "height": 10, "dark_count": 1, "functions": []}
+    wfs = wfs_mod.WavefrontSensor({**conf, "downsample_factor": 4})
+    frame = np.arange(110, dtype=np.uint16).reshape(10, 11)
+    wfs.data = frame
+    wfs.expose()
+    blocks = frame[:8, :8].reshape(2, 4, 2, 4).mean(axis=(1, 3))
+    np.testing.assert_array_equal(wfs.read(block=False), np.round(blocks))
+    wfs.close()
+
+    with pytest.raises(ValueError, match="downsample_factor 11 is larger"):
+        wfs_mod.WavefrontSensor({**conf, "downsample_factor": 11})
+
+
 @pytest.mark.parametrize("extra", [{"downsample_factor": 2}, {"rotation_angle": 30.0}])
 def test_take_dark_matches_the_raw_frame_it_is_subtracted_from(monkeypatch, extra):
     from testsupport import private_stream
