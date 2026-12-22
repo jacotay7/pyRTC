@@ -141,7 +141,10 @@ def test_read_yaml_and_bind_socket(tmp_path):
     assert conf["a"] == 1
 
     sock = utils.bind_socket("127.0.0.1", 47000, max_attempts=2)
-    assert sock is not None
+    port = sock.getsockname()[1]
+    sock.listen()
+    with pytest.raises(RuntimeError, match=str(port)):
+        utils.bind_socket("127.0.0.1", port)
     sock.close()
 
 

@@ -1,4 +1,5 @@
 import copy
+import signal
 import socket
 import time
 from pathlib import Path
@@ -10,7 +11,7 @@ import yaml
 from testsupport import private_synthetic_config, publishing_chain
 from pyrtc.calibration import save_calibration
 from pyrtc.manager import HardComponentRuntime, RTCManager
-from pyrtc.rpc import _socket_read_json, _socket_send_json
+from pyrtc.rpc import _JsonReader, _socket_send_json
 from pyrtc.streams import (
     clear_shms,
     create_stream,
@@ -268,6 +269,25 @@ def test_status_reports_component_safety(private_system):
     assert components["wfs"]["safety"] is None
 
 
+def test_terminated_hard_component_still_closes(private_system):
+    """SIGTERM ends a child through its ``close()``, so the device is released."""
+    config_path, _names = private_system
+    manager = RTCManager.from_config_file(config_path, mode="hard")
+    manager._build_runtimes()
+    runtime = manager.runtimes["wfc"]
+    runtime.start()
+    process = runtime.launcher.process
+    try:
+        assert runtime.launcher.get_property("flat") == [0.0] * 97
+        process.terminate()
+        assert process.wait(10.0) == 128 + signal.SIGTERM
+    finally:
+        runtime.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(10.0)
+
+
 def test_hard_runtime_fetches_safety_over_rpc():
     from pyrtc.loop import Loop
     from pyrtc.manager import HardComponentRuntime
@@ -392,13 +412,13 @@ def test_socket_json_helpers_handle_back_to_back_messages():
         _socket_send_json(left, {"type": "get", "property": "gain"})
         _socket_send_json(left, {"status": "OK", "property": 1.25})
 
-        buffer = ""
-        first, buffer = _socket_read_json(right, buffer)
-        second, buffer = _socket_read_json(right, buffer)
+        reader = _JsonReader()
+        first = reader.read(right)
+        second = reader.read(right)
 
         assert first == {"type": "get", "property": "gain"}
         assert second == {"status": "OK", "property": 1.25}
-        assert buffer == ""
+        assert reader.buffer == b""
     finally:
         left.close()
         right.close()

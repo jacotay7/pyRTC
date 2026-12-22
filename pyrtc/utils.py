@@ -471,13 +471,14 @@ def signal_2d(signal, layout):
     return cur_signal_2d
 
 
-def bind_socket(host, start_port, max_attempts=5):
-    """Bind a TCP socket, retrying across a short range of ports.
+def bind_socket(host, start_port, max_attempts=1):
+    """Bind a TCP socket to ``start_port``, or to one of the ports after it.
 
-    This is primarily used by hard-RTC launcher/listener code so child hardware
-    processes can recover from a busy preferred port without embedding their own
-    retry logic.
+    Up to ``max_attempts`` consecutive ports are tried; raises
+    ``RuntimeError`` when none can be bound. The hard-RTC listener tries one
+    port only, because its launcher knows no other.
     """
+    error = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # Allow reuse of socket addresses
 
@@ -488,17 +489,12 @@ def bind_socket(host, start_port, max_attempts=5):
             logger.info("Bound socket to %s:%s", host, start_port + attempt)
             return sock
         except OSError as e:
+            error = e
             logger.warning("Failed to bind to %s:%s: %s", host, start_port + attempt, e)
-            if e.errno == socket.errno.EADDRINUSE:
-                logger.info("Address already in use. Trying next port.")
-            else:
-                logger.error("Unexpected socket bind failure. Stopping attempts.")
+            if e.errno != socket.errno.EADDRINUSE:
                 break
-    else:
-        # After all attempts, if no binding was successful, raise an exception
-        raise RuntimeError("Failed to bind socket after multiple attempts")
-
-    return -1
+    sock.close()
+    raise RuntimeError(f"Failed to bind {host}:{start_port}: {error}") from error
 
 
 _PRIORITY_WARNING_EMITTED = False
