@@ -714,6 +714,14 @@ class RTCManager:
         return self.config
 
     def build(self) -> dict:
+        """Construct the soft-RTC components, without starting them.
+
+        A hard-RTC component creates its streams in a child process, which
+        :meth:`start` launches. Soft-RTC components that come after one in the
+        start order may read those streams, so :meth:`start` constructs them
+        too, each in its turn.
+        """
+
         with self._lock:
             if not self.validated:
                 self.validate()
@@ -726,8 +734,13 @@ class RTCManager:
                     log_dir=self._manager_log_dir(),
                     log_file=self._manager_log_file(),
                 )
+                after_hard = False
                 for section_name in self._component_start_order():
                     runtime = self.runtimes[section_name]
+                    if runtime.mode == "hard-rtc":
+                        after_hard = True
+                    elif after_hard:
+                        continue
                     resource_section = getattr(runtime, "resource_section", None)
                     if resource_section is not None:
                         provider = self.get_component(resource_section)

@@ -64,6 +64,8 @@ This is useful when you need:
 - reduced coupling between control logic and hardware code
 - operational patterns that avoid keeping everything in one interpreter
 
+The two modes can be mixed with ``manager.component_modes`` (for example ``{wfc: hard-rtc}``). ``manager.build()`` then constructs only the soft-RTC components that come before the first hard-RTC one in the start order; ``manager.start()`` launches or constructs the rest in order, because they may need streams that a child process creates.
+
 The tradeoff is additional orchestration complexity and a higher burden on deployment discipline.
 
 Component Lifecycle
