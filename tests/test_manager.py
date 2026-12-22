@@ -759,6 +759,62 @@ def test_manager_uses_hard_runtime_with_launcher_integration(monkeypatch, privat
     assert any(entry[0] == "shutdown" for entry in calls)
 
 
+def test_hard_component_needs_no_main_block(private_system, tmp_path):
+    """The child builds the section's class: telemetry, or a class of the user's."""
+    config_path, _names = private_system
+    (tmp_path / "adapter_helper.py").write_text("GAIN = 4\n", encoding="utf-8")
+    adapter = tmp_path / "lab_dm.py"
+    adapter.write_text(
+        "from adapter_helper import GAIN\n"
+        "from pyrtc.component import Component\n"
+        "class First(Component):\n"
+        "    pass\n"
+        "class LabStage(Component):\n"
+        "    EXTRA_CONFIG_KEYS = ('speed',)\n"
+        "    def __init__(self, conf):\n"
+        "        super().__init__(conf)\n"
+        "        self.speed = conf['speed'] * GAIN\n",
+        encoding="utf-8",
+    )
+    config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    config["telemetry"] = {"data_dir": str(tmp_path / "data")}
+    config["stage"] = {"class_name": "LabStage", "class_file": str(adapter), "speed": 2}
+    config["manager"]["component_modes"] = {"telemetry": "hard-rtc", "stage": "hard-rtc"}
+    Path(config_path).write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(tmp_path))  # this process loads the class too
+        manager = RTCManager.from_config_file(config_path)
+        manager._build_runtimes()
+        processes = []
+        for section in ("telemetry", "stage"):
+            manager.runtimes[section].start()
+            processes.append(manager.get_component(section).process)
+    try:
+        for section in ("telemetry", "stage"):
+            assert manager.runtimes[section].refresh_health() == "running"
+        assert manager.get_component("telemetry").run("list_sessions") == []
+        assert manager.get_component("stage").get_property("speed") == 8
+    finally:
+        manager.close()
+    assert [process.poll() for process in processes] == [0, 0]
+
+
+def test_only_scripts_of_the_user_run_as_scripts(tmp_path):
+    script = tmp_path / "my_wfs.py"
+    script.write_text('if __name__ == "__main__":\n    pass\n', encoding="utf-8")
+    module = tmp_path / "my_wfc.py"
+    module.write_text("class MyWFC:\n    pass\n", encoding="utf-8")
+    import pyrtc.loop
+
+    files = {"wfs": str(script), "wfc": str(module), "loop": pyrtc.loop.__file__}
+    manager = RTCManager.from_config({"manager": {"component_files": files}})
+    assert manager._runs_own_script("wfs")
+    assert not manager._runs_own_script("wfc")
+    assert not manager._runs_own_script("loop")
+    assert not manager._runs_own_script("telemetry")
+
+
 def test_manager_requires_config_path_for_hard_mode_from_dict():
     manager = RTCManager.from_config(
         {
