@@ -1177,7 +1177,7 @@ class ManagerMainWindow(QMainWindow):
             self, "Load pyrtc Config", "", "YAML Files (*.yaml *.yml)"
         )
         if path:
-            self.load_config(path, mode=self.manager_mode)
+            self.load_config(path)
 
     def load_config(self, config_path: str, *, mode: str | None = None) -> None:
         try:
@@ -1199,7 +1199,7 @@ class ManagerMainWindow(QMainWindow):
         except Exception as exc:
             self._show_error("Save failed", exc)
             return
-        self.statusBar().showMessage(f"Saved {path}", 3000)
+        self._report_saved(path)
 
     def save_config_as(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -1212,7 +1212,13 @@ class ManagerMainWindow(QMainWindow):
         except Exception as exc:
             self._show_error("Save failed", exc)
             return
-        self.statusBar().showMessage(f"Saved {saved_path}", 3000)
+        self._report_saved(saved_path)
+
+    def _report_saved(self, path: str) -> None:
+        message = f"Saved {path}"
+        if self.adapter.backup_path:
+            message += f" without its comments; original in {self.adapter.backup_path}"
+        self.statusBar().showMessage(message, 8000)
 
     def _store_component_position(self, section_name: str, x: float, y: float) -> None:
         try:
