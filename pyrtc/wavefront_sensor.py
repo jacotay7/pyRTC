@@ -79,7 +79,11 @@ def downsample_int32_image_jit(image, N):
 @jit(nopython=True, nogil=True, cache=True, fastmath=True, parallel=True)
 def rotate_image_jit(image, angle_rad):
     """
-    Numba-optimized parallel bilinear interpolation rotation.
+    Numba-optimized parallel bilinear interpolation rotation about the image centre.
+
+    The centre is ``((h - 1) / 2, (w - 1) / 2)``, so a square image turned by a
+    multiple of 90 degrees keeps every pixel. Integer images are rounded to
+    the nearest value. Pixels that come from outside the image are 0.
 
     Parameters:
     - image: 2D NumPy array (int32 or float) with shape (H, W)
@@ -92,11 +96,17 @@ def rotate_image_jit(image, angle_rad):
     cos_angle = np.cos(angle_rad)
     sin_angle = np.sin(angle_rad)
 
-    # Center of rotation
-    cx, cy = w / 2.0, h / 2.0
+    # Centre of rotation: pixel centres sit at integer indices.
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    # Rounding error must not push a point that lies on the border outside it.
+    eps = 1e-6
 
     # Output image (same size as input)
     rotated = np.zeros_like(image)
+    # Integer images are rounded; 0.5 stored in one is 0.
+    probe = np.zeros(1, dtype=image.dtype)
+    probe[0] = 0.5
+    round_offset = 0.5 if probe[0] == 0 else 0.0
 
     for y in prange(h):
         for x in range(w):
@@ -109,16 +119,12 @@ def rotate_image_jit(image, angle_rad):
             y_orig = -x_centered * sin_angle + y_centered * cos_angle + cy
 
             # Check if the source coordinates are within bounds
-            if 0 <= x_orig < w - 1 and 0 <= y_orig < h - 1:
+            if -eps <= x_orig <= w - 1 + eps and -eps <= y_orig <= h - 1 + eps:
+                x_orig = min(max(x_orig, 0.0), w - 1.0)
+                y_orig = min(max(y_orig, 0.0), h - 1.0)
                 # Bilinear interpolation
-                x0, x1 = int(np.floor(x_orig)), int(np.ceil(x_orig))
-                y0, y1 = int(np.floor(y_orig)), int(np.ceil(y_orig))
-
-                # Ensure indices are within bounds
-                if x1 >= w:
-                    x1 = w - 1
-                if y1 >= h:
-                    y1 = h - 1
+                x0, y0 = int(x_orig), int(y_orig)
+                x1, y1 = min(x0 + 1, w - 1), min(y0 + 1, h - 1)
 
                 # Interpolation weights
                 wx = x_orig - x0
@@ -132,6 +138,8 @@ def rotate_image_jit(image, angle_rad):
                     + image[y1, x1] * wx * wy
                 )
 
+                if round_offset > 0:
+                    val = np.floor(val + round_offset)
                 rotated[y, x] = val
 
     return rotated
