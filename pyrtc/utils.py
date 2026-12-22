@@ -321,6 +321,28 @@ def generate_circular_aperture_mask(N, R, ratio):
     return mask.astype(bool)
 
 
+def shwfs_geometry(image_shape, sub_ap_spacing):
+    """
+    Return the SHWFS sub-aperture size and count that pyrtc uses.
+
+    Sub-apertures are whole pixels wide, so the spacing is rounded first.
+
+    Parameters
+    ----------
+    image_shape : tuple of int
+        Shape of the processed (downsampled) WFS image.
+    sub_ap_spacing : float
+        Configured sub-aperture spacing in pixels.
+
+    Returns
+    -------
+    region_size, num_regions : int
+        Sub-aperture width in pixels, and sub-apertures per side.
+    """
+    region_size = max(1, int(np.round(sub_ap_spacing)))
+    return region_size, int(min(image_shape)) // region_size
+
+
 def load_data(filename, dtype=None):
     if filename.endswith(".npy"):
         data = np.load(filename)

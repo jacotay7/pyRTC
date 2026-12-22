@@ -766,6 +766,46 @@ def test_pupil_location_parsing():
         slopes_mod.parse_pupil_location("1,2,3")
 
 
+@pytest.mark.parametrize("spacing", [7.6, 8.0, 8.4, 8.5])
+def test_shwfs_geometry_is_the_same_in_config_streams_and_component(spacing, tmp_path):
+    """A fractional spacing is rounded once, by every place that counts sub-apertures."""
+    from pyrtc.config_schema import (
+        ConfigValidationError,
+        read_system_config,
+        validate_system_config,
+    )
+    from pyrtc.streams import expected_output_shm_specs_for_config
+    from testsupport import private_synthetic_config
+
+    path, _ = private_synthetic_config(tmp_path)
+    config = read_system_config(path, validate=False)
+    config["wfs"].update(width=76, height=76)
+    config["slopes"]["sub_ap_spacing"] = spacing
+    config["slopes"]["functions"] = []
+    planned = expected_output_shm_specs_for_config(config)
+    names = config["slopes"]["output_streams"]
+
+    wfs = private_stream("wfs", (76, 76), np.int32)
+    proc = slopes_mod.SlopesProcess({**config["slopes"], "input_streams": {"wfs": wfs.name}})
+    try:
+        assert proc.num_regions == 9
+        shapes = {"signal": (162,), "signal_2d": (18, 9)}
+        assert proc.signal_shape == shapes["signal"]
+        assert proc.signal_2d_shape == shapes["signal_2d"]
+        for role in ("signal", "signal_2d"):
+            assert planned[names[role]]["shape"] == shapes[role]
+        config["streams"] = {
+            role: {"shape": list(shapes[role])} for role in ("signal", "signal_2d")
+        }
+        validate_system_config(config)
+        config["streams"]["signal"]["shape"] = [2 * 10**2]
+        with pytest.raises(ConfigValidationError, match="streams.signal"):
+            validate_system_config(config)
+    finally:
+        proc.close()
+        clear_shms(list(names.values()))
+
+
 def test_shwfs_grid_uses_the_shorter_image_side():
     """A non-square SHWFS image gets as many sub-apertures as its shorter side holds."""
 

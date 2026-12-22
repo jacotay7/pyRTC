@@ -245,12 +245,10 @@ def expected_output_shm_specs_for_config(system_conf: dict) -> dict[str, dict[st
                     "dtype": np.float32,
                 }
         elif wfs_type == "shwfs":
-            downsample = int(wfs_conf.get("downsample_factor", 0) or 0)
-            side = min(int(wfs_conf.get("width", 1)), int(wfs_conf.get("height", 1)))
-            if downsample > 0:
-                side = max(1, side // downsample)
-            spacing = int(round(float(slopes_conf.get("sub_ap_spacing", 1))))
-            num_regions = max(1, side // max(1, spacing))
+            from pyrtc.utils import shwfs_geometry
+
+            spacing = float(slopes_conf.get("sub_ap_spacing", 1))
+            num_regions = max(1, shwfs_geometry(image_shape, spacing)[1])
             signal2d_shape = (2 * num_regions, num_regions)
             signal_size = int(np.prod(signal2d_shape))
             specs[output_aliases.get("signal", "signal")] = {
