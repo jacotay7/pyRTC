@@ -179,7 +179,7 @@ class UnavailableStreamPlaceholder(QFrame):
         self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.title_label)
 
-        self.status_label = QLabel("Stream unavailable")
+        self.status_label = QLabel("Waiting for stream")
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.status_label)
 
@@ -306,12 +306,10 @@ class Stream2DWidget(QFrame):
             interpolation="nearest",
             aspect=self._aspect,
             origin="upper",
-            vmin=vmin,
-            vmax=vmax,
+            norm=self._make_norm(vmin, vmax),
         )
         self.axes.set_xticks([])
         self.axes.set_yticks([])
-        self._linear_norm = Normalize(vmin=vmin, vmax=vmax)
         self._sync_colorbar()
         self._update_figure_layout()
 
@@ -374,18 +372,33 @@ class Stream2DWidget(QFrame):
         self.settings_menu.addAction(remove_action)
 
     def _resolve_color_limits(self, frame):
-        frame_min = float(np.min(frame))
-        frame_max = float(np.max(frame))
-        if self.log_scale:
-            frame_min = max(frame_min, frame_max / 1e3 if frame_max > 0 else 1e-3)
-            frame_max = max(frame_max, 1e-2)
+        """Return ``(vmin, vmax)`` from the finite pixels and the static limits.
+
+        The result is always ordered, finite, and positive on a log scale, so
+        it is valid for ``Normalize`` and ``LogNorm``.
+        """
+
+        finite = frame[np.isfinite(frame)]
+        vmin = float(np.min(finite)) if finite.size else 0.0
+        vmax = float(np.max(finite)) if finite.size else 1.0
         if self.static_vmin is not None:
-            frame_min = self.static_vmin
+            vmin = self.static_vmin
         if self.static_vmax is not None:
-            frame_max = self.static_vmax
-        if frame_min == frame_max:
-            frame_max = frame_min + 1e-6
-        return frame_min, frame_max
+            vmax = self.static_vmax
+        if self.log_scale:
+            if vmax <= 0:
+                vmin, vmax = 1e-3, 1.0
+            elif vmin <= 0:
+                vmin = vmax / 1e3
+        if vmin >= vmax:
+            if self.static_vmax is not None and self.static_vmin is None:
+                vmin = vmax / 2 if self.log_scale else vmax - max(abs(vmax) * 1e-6, 1e-6)
+            else:
+                vmax = vmin + max(abs(vmin) * 1e-6, 1e-6)
+        return vmin, vmax
+
+    def _make_norm(self, vmin, vmax):
+        return LogNorm(vmin=vmin, vmax=vmax) if self.log_scale else Normalize(vmin=vmin, vmax=vmax)
 
     def _sync_colorbar(self):
         if self.show_colorbar:
@@ -424,8 +437,13 @@ class Stream2DWidget(QFrame):
         self.status_label.setVisible(self.show_stats)
         self._apply_status_style()
 
-        min_text = f"min {np.min(frame):.3g}" if self.show_range else ""
-        max_text = f"max {np.max(frame):.3g}" if self.show_range else ""
+        finite = frame[np.isfinite(frame)]
+        bad_pixels = frame.size - finite.size
+        title = self.connection.display_name
+        self.title_label.setText(f"{title}  \u26a0 {bad_pixels} NaN/Inf" if bad_pixels else title)
+        low, high = (np.min(finite), np.max(finite)) if finite.size else (np.nan, np.nan)
+        min_text = f"min {low:.3g}" if self.show_range else ""
+        max_text = f"max {high:.3g}" if self.show_range else ""
         self.min_label.setVisible(self.show_range)
         self.max_label.setVisible(self.show_range)
         if (min_text, max_text) != self._last_range_text:
@@ -516,15 +534,10 @@ class Stream2DWidget(QFrame):
 
         frame = snapshot["frame"]
         vmin, vmax = self._resolve_color_limits(frame)
-        self._linear_norm = Normalize(vmin=vmin, vmax=vmax)
-        if self.log_scale:
-            self.image.set_norm(LogNorm(vmin=max(vmin, 1e-6), vmax=max(vmax, vmin + 1e-6)))
-        else:
-            self.image.set_norm(self._linear_norm)
+        self.image.set_norm(self._make_norm(vmin, vmax))
         self._update_stats(frame, snapshot["fps_text"])
         if snapshot["changed"] or force_draw:
             self.image.set_data(frame)
-            self.image.set_clim(vmin, vmax)
             if self.colorbar is not None:
                 self.colorbar.update_normal(self.image)
                 self._style_colorbar()
@@ -566,8 +579,11 @@ class MosaicViewerWindow(QMainWindow):
 
     The window manages global viewer state such as theme selection, refresh
     cadence, grid geometry, and bulk operations across all panels. It is the
-    main application object behind ``pyrtc-view``.
+    main application object behind ``pyrtc-view``. Streams that do not exist
+    show a placeholder and are retried every ``RECONNECT_INTERVAL_MS``.
     """
+
+    RECONNECT_INTERVAL_MS = 2000
 
     def __init__(
         self,
@@ -592,12 +608,7 @@ class MosaicViewerWindow(QMainWindow):
         while len(self.cells) < self.rows * self.cols:
             self.cells.append(None)
 
-        connections = [StreamConnection(name) for name in shm_names]
-        frames = [connection.cached_frame for connection in connections]
-        width, height = compute_window_size(frames, self.rows, self.cols, pixel_scale)
-
         self.setWindowTitle(f"{' '.join(shm_names)} - PyRTC Viewer")
-        self.resize(width, height)
 
         central_widget = QWidget(self)
         self.setCentralWidget(central_widget)
@@ -673,12 +684,21 @@ class MosaicViewerWindow(QMainWindow):
         self._last_panel_errors = 0
         self._build_settings_menu()
         self.rebuild_grid()
+        frames = [panel.connection.cached_frame for panel in self.panels.values()]
+        if not frames:  # nothing is running yet: size for a small image
+            frames = [np.zeros((32, 32))]
+        self.resize(*compute_window_size(frames, self.rows, self.cols, pixel_scale))
         self.apply_theme(self.theme_name)
 
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.refresh_panels)
         self.timer.start(max(1, 1000 // self.fps))
+
+        # Streams may appear after the viewer starts.
+        self.reconnect_timer = QTimer(self)
+        self.reconnect_timer.timeout.connect(self.reconnect_missing_streams)
+        self.reconnect_timer.start(self.RECONNECT_INTERVAL_MS)
 
     def _pause_refresh(self):
         if not hasattr(self, "timer"):
@@ -822,6 +842,38 @@ class MosaicViewerWindow(QMainWindow):
         self._last_panel_errors = error_count
         return error_count
 
+    def _add_panel(self, index, connection):
+        panel = Stream2DWidget(
+            connection,
+            remove_callback=lambda checked=False, idx=index: self.remove_plot_at(idx),
+            static_vmin=self.static_vmin,
+            static_vmax=self.static_vmax,
+            show_colorbar=self._show_colorbars,
+            show_stats=self._show_stats,
+            show_range=self._show_range,
+            font_size=self.font_size,
+        )
+        self.panels[index] = panel
+        self.grid_layout.addWidget(panel, index // self.cols, index % self.cols)
+        return panel
+
+    def reconnect_missing_streams(self):
+        """Replace the placeholder of every stream that has become available."""
+
+        for index, placeholder in list(self.placeholders.items()):
+            name = self.cells[index]
+            if name is None:
+                continue
+            try:
+                connection = StreamConnection(name)
+            except Exception:
+                continue
+            self.grid_layout.removeWidget(placeholder)
+            placeholder.setParent(None)
+            placeholder.deleteLater()
+            del self.placeholders[index]
+            self._add_panel(index, connection).apply_theme(THEMES[self.theme_name])
+
     def rebuild_grid(self):
         refresh_was_active = self._pause_refresh()
         self._clear_grid_widgets()
@@ -841,21 +893,15 @@ class MosaicViewerWindow(QMainWindow):
                 self.grid_layout.addWidget(placeholder, row_index, col_index)
             else:
                 try:
-                    panel = Stream2DWidget(
-                        StreamConnection(name),
-                        remove_callback=lambda checked=False, idx=index: self.remove_plot_at(idx),
-                        static_vmin=self.static_vmin,
-                        static_vmax=self.static_vmax,
-                        show_colorbar=self._show_colorbars,
-                        show_stats=self._show_stats,
-                        show_range=self._show_range,
-                        font_size=self.font_size,
-                    )
-                    self.panels[index] = panel
-                    self.grid_layout.addWidget(panel, row_index, col_index)
-                except Exception:
+                    self._add_panel(index, StreamConnection(name))
+                except Exception as exc:
                     connection_errors += 1
-                    logging.exception("Viewer panel reconnect failed for cell %s (%s)", index, name)
+                    if isinstance(exc, FileNotFoundError):
+                        logging.warning("Stream %s does not exist yet; waiting for it", name)
+                    else:
+                        logging.exception(
+                            "Viewer panel reconnect failed for cell %s (%s)", index, name
+                        )
                     placeholder = UnavailableStreamPlaceholder(name, self.reset_streams)
                     self.placeholders[index] = placeholder
                     self.grid_layout.addWidget(placeholder, row_index, col_index)
@@ -963,6 +1009,7 @@ class MosaicViewerWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.reconnect_timer.stop()
         self._clear_grid_widgets()
         self.panels = {}
         self.placeholders = {}
