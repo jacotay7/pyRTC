@@ -30,6 +30,16 @@ STREAM_WAIT_SLICE = 0.1
 # Default time ``close()`` waits for each worker thread to leave its function.
 DEFAULT_CLOSE_TIMEOUT = 2.0
 
+# Default time ``stop()`` waits for the worker functions to finish their frame.
+DEFAULT_STOP_TIMEOUT = 1.0
+
+
+class ComponentStoppedError(RuntimeError):
+    """Ends a worker's blocking read when its component is stopped.
+
+    Only raised in worker threads, whose loop catches it.
+    """
+
 
 class ComponentClosedError(RuntimeError):
     """Raised by a blocking read when its component is closed while waiting."""
@@ -142,6 +152,9 @@ class Component:
         self.work_threads = []
         self.worker_functions = []
         self._workers_lock = threading.Lock()
+        # Thread id -> lock held by that worker during each call.
+        self._worker_locks = {}
+        self._stopped_at = 0.0
         self.section_name = conf.get("_sectionName")
         self.system_streams = dict(conf.get("_systemStreams", {}))
         self._stream_inputs = {}
@@ -302,6 +315,7 @@ class Component:
         # between two calls is never folded into the wait baseline. The wait
         # is sliced so close() can end it.
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        in_worker = threading.get_ident() in self._worker_locks
         while True:
             if not self.alive:
                 raise ComponentClosedError(
@@ -312,8 +326,15 @@ class Component:
             else:
                 wait = min(STREAM_WAIT_SLICE, max(0.0, deadline - time.monotonic()))
             try:
-                return stream.read_after_publication(consumed, timeout=wait, out=out)
+                publication = stream.read_after_publication(consumed, timeout=wait, out=out)
+                # A frame from before stop() is still processed (it may be the
+                # flat that was just sent to a corrector), a later one is not.
+                if self.running or not in_worker or publication.write_time <= self._stopped_at:
+                    return publication
+                raise ComponentStoppedError(name)
             except TimeoutError:
+                if in_worker and not self.running:
+                    raise ComponentStoppedError(name) from None
                 if deadline is not None and time.monotonic() >= deadline:
                     raise
 
@@ -468,6 +489,42 @@ class Component:
             raise
         return
 
+    def _worker_call(self, function_name: str):
+        """Return the function a worker thread calls in a loop.
+
+        It runs ``function_name`` while the component is running, holding a
+        lock that lets :meth:`stop` wait for the call to end. The calling
+        thread is registered as a worker of this component.
+        """
+
+        function = getattr(self, function_name, None)
+        lock = self._worker_locks.setdefault(threading.get_ident(), threading.Lock())
+
+        def call():
+            with lock:
+                if not self.running:
+                    return
+                try:
+                    function()
+                except ComponentStoppedError:
+                    pass
+
+        return call
+
+    def _wait_for_workers(self, timeout: float) -> None:
+        """Wait until no worker function is running, except the caller's own."""
+
+        deadline = time.monotonic() + timeout
+        for thread_id, lock in list(self._worker_locks.items()):
+            if thread_id == threading.get_ident():
+                continue
+            if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                self.logger.warning(
+                    "A worker function is still busy %.3g s after stop()", float(timeout)
+                )
+                return
+            lock.release()
+
     def _start_workers(self) -> None:
         """Start one worker thread per entry in ``functions``, once."""
 
@@ -494,10 +551,20 @@ class Component:
 
         The worker threads stay alive and :meth:`start` resumes them. Use
         :meth:`close` to end them and release the component's streams.
+
+        Frames published after this call are not processed. It returns once
+        the worker functions have finished their current frame, so nothing is
+        written afterwards; one that is still busy after
+        ``DEFAULT_STOP_TIMEOUT`` seconds (a camera waiting for a frame) is
+        logged and left to finish.
         """
         component_logger = getattr(self, "logger", logger)
         try:
+            self._stopped_at = time.time()
             self.running = False
+            # close() has its own wait.
+            if not getattr(self, "_closed", False):
+                self._wait_for_workers(DEFAULT_STOP_TIMEOUT)
             component_logger.info("Stopped component")
         except Exception:
             component_logger.exception("Failed to stop component")
