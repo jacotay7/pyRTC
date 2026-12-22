@@ -311,6 +311,7 @@ def expected_output_shm_specs_for_config(system_conf: dict) -> dict[str, dict[st
         }
         specs[output_aliases.get("strehl", "strehl")] = {"shape": (1,), "dtype": np.float64}
         specs[output_aliases.get("tiptilt", "tiptilt")] = {"shape": (1,), "dtype": np.float64}
+        specs[output_aliases.get("tiptilt_xy", "tiptilt_xy")] = {"shape": (2,), "dtype": np.float64}
 
     return specs
 
