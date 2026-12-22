@@ -11,8 +11,7 @@ import numpy as np
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
-from rotpy.camera import CameraList
-from rotpy.system import SpinSystem
+from pyrtc.utils import require_optional
 
 
 logger = get_logger(__name__)
@@ -40,6 +39,9 @@ class SpinnakerScienceCamera(ScienceCamera):
 
     def __init__(self, conf):
         try:
+            feature = "SpinnakerScienceCamera"
+            CameraList = require_optional("rotpy.camera", "spinnaker", feature).CameraList
+            SpinSystem = require_optional("rotpy.system", "spinnaker", feature).SpinSystem
             super().__init__(conf)
 
             system = SpinSystem()

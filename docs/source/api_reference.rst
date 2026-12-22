@@ -44,16 +44,18 @@ Module Index
 
    synthetic_systems
    hcipy_interface
+   specula_interface
    genicam_camera
    micromanager_camera
    bmc_dm
+   ximea_wfs
+   spinnaker_science_cam
+   alpao_dm
+   pi_modulator
 
 Notes
 -----
 
-Hardware adapters whose vendor SDK is imported at module load (ALPAO, XIMEA,
-Spinnaker, PI, OOPAO, SPECULA) are not listed here, because those SDKs may
-not be installed on the docs host. The adapters listed above import their SDK
-only when constructed.
-Those adapters are still documented in source and in the hardware example
-modules under ``pyrtc.hardware``.
+The hardware adapters listed above import their vendor SDK only when they are
+constructed, so they are documented here without it. ``oopao_interface`` needs
+OOPAO at import; see its docstrings and the examples.

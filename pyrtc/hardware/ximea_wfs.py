@@ -10,8 +10,8 @@ import time
 
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
+from pyrtc.utils import require_optional
 from pyrtc.wavefront_sensor import WavefrontSensor
-from ximea import xiapi
 
 
 logger = get_logger(__name__)
@@ -38,6 +38,7 @@ class XIMEAWFS(WavefrontSensor):
 
     def __init__(self, conf):
         try:
+            xiapi = require_optional("ximea.xiapi", "ximea", "XIMEAWFS")
             super().__init__(conf)
             self.cam = xiapi.Camera()
             self.cam.open_device_by("XI_OPEN_BY_SN", conf["serial"])

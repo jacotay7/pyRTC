@@ -8,11 +8,9 @@ drive a pyramid wavefront sensor.
 
 import os
 
-from pipython import GCSDevice, pitools
-
 from pyrtc.modulator import Modulator
 from pyrtc.manager import launch_component
-from pyrtc.utils import set_from_config
+from pyrtc.utils import require_optional, set_from_config
 
 
 class PIModulator(Modulator):
@@ -27,6 +25,9 @@ class PIModulator(Modulator):
     def __init__(self, conf) -> None:
         try:
             super().__init__(conf)
+            GCSDevice = require_optional("pipython", "pi", "PIModulator").GCSDevice
+            pitools = require_optional("pipython.pitools", "pi", "PIModulator")
+            self._pitools = pitools
 
             self.amplitude_x = conf["amplitude"]
             self.relative_amp = set_from_config(conf, "relative_amplitude", 1.0)
@@ -83,6 +84,7 @@ class PIModulator(Modulator):
         super().close(*args, **kwargs)
 
     def define_circle(self):
+        pitools = self._pitools
         try:
             num_points = int(1.0 / (self.frequency * self.sampling))
             self.logger.info(
@@ -146,6 +148,7 @@ class PIModulator(Modulator):
         return
 
     def set_position(self, position):
+        pitools = self._pitools
         try:
             self.logger.info("Setting PI modulator position to %s", position)
             if len(position) < 2:

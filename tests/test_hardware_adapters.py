@@ -45,6 +45,7 @@ def test_ximea_wfs_init_and_controls(monkeypatch):
     fake_xiapi = types.SimpleNamespace(Camera=_Camera, Image=_Image)
     fake_ximea = types.SimpleNamespace(xiapi=fake_xiapi)
     monkeypatch.setitem(sys.modules, "ximea", fake_ximea)
+    monkeypatch.setitem(sys.modules, "ximea.xiapi", fake_xiapi)
 
     sys.modules.pop("pyrtc.hardware.ximea_wfs", None)
     module = importlib.import_module("pyrtc.hardware.ximea_wfs")
@@ -225,6 +226,7 @@ def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
 
     fake_xiapi = types.SimpleNamespace(Camera=_XiCamera, Image=_XiImage)
     monkeypatch.setitem(sys.modules, "ximea", types.SimpleNamespace(xiapi=fake_xiapi))
+    monkeypatch.setitem(sys.modules, "ximea.xiapi", fake_xiapi)
     sys.modules.pop("pyrtc.hardware.ximea_wfs", None)
     ximea = importlib.import_module("pyrtc.hardware.ximea_wfs")
     wfs = ximea.XIMEAWFS(
@@ -434,6 +436,39 @@ def test_hardware_lazy_import_reports_missing_dependency(
     message = str(excinfo.value)
     assert f"Unable to import pyrtc.hardware.{symbol_name}" in message
     assert missing_dependency in message
+
+
+@pytest.mark.parametrize(
+    ("symbol_name", "module_name", "sdk", "extra"),
+    [
+        ("XIMEAWFS", "ximea_wfs", "ximea", "ximea"),
+        ("SpinnakerScienceCamera", "spinnaker_science_cam", "rotpy", "spinnaker"),
+        ("PIModulator", "pi_modulator", "pipython", "pi"),
+    ],
+)
+def test_vendor_sdk_is_imported_only_when_an_adapter_is_built(
+    monkeypatch, symbol_name, module_name, sdk, extra
+):
+    from testsupport import private_stream
+
+    for core in ("pyrtc.wavefront_sensor", "pyrtc.science_camera"):
+        monkeypatch.setattr(importlib.import_module(core), "create_stream", private_stream)
+    for name in [name for name in sys.modules if name.split(".")[0] == sdk]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, sdk, None)  # makes the import raise ImportError
+    sys.modules.pop(f"pyrtc.hardware.{module_name}", None)
+    adapter = getattr(importlib.import_module(f"pyrtc.hardware.{module_name}"), symbol_name)
+
+    conf = {
+        "name": "adapter",
+        "width": 8,
+        "height": 8,
+        "dark_count": 1,
+        "integration": 1,
+        "functions": [],
+    }
+    with pytest.raises(ImportError, match=rf"{symbol_name} needs .*pyrtcao\[{extra}\]"):
+        adapter(conf)
 
 
 def _oopao_conf():
