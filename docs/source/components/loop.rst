@@ -89,12 +89,12 @@ Interaction-Matrix Calibration
 
 - ``push-pull`` (default): each mode is poked to ``+poke_amp`` and
   ``-poke_amp`` in turn.
+- ``cacofoni``: every mode is modulated at once at its own frequency, for
+  calibration on sky (see `CACOFONI`_ below).
 - ``hadamard``: all modes are poked at once with ``+/-poke_amp`` Hadamard
   patterns and the IM is demultiplexed. For the same number of frames, white
   sensor noise in the IM drops by about ``sqrt(num_modes)``.
 - ``docrime``: random-perturbation calibration.
-- ``cacofoni``: every mode is modulated at once at its own frequency, for
-  calibration on sky (see `CACOFONI`_ below).
 
 After each poke, ``im_settle_frames`` frames (default 1) are discarded before
 ``num_iters_im`` frames are averaged, so frames exposed while the corrector was
@@ -112,8 +112,33 @@ round trip never completes within ``im_timeout`` seconds (default 30), a
 ``check_round_trip()`` yourself before other steps that need the live
 pipeline, such as taking reference slopes.
 
+Safety Watchdog
+---------------
+
+While the loop is closed, each integrator waits at most ``watchdog_timeout``
+seconds (default 1.0) for a new ``signal`` frame. After that it declares the
+input stale, skips the iteration, logs a warning saying whether the signal's
+producer is still alive (stalled) or has exited, and applies
+``watchdog_action``:
+
+- ``hold`` (default): keep the last correction on the corrector and keep
+  waiting. The loop resumes by itself with the next frame.
+- ``open``: stop the loop. Start it again once the input is back.
+- ``flatten``: stop the loop and flatten the corrector.
+
+.. code-block:: yaml
+
+  loop:
+    watchdog_timeout: 0.5   # seconds; null or 0 disables the watchdog
+    watchdog_action: open
+
+``loop.safety_status()`` reports ``input_stale``, ``producer_alive``, the
+number of stale episodes, and human-readable ``alerts``. The manager includes
+it as ``safety`` in each component's status (soft and hard RTC), and the
+manager GUI shows alerts on the component's graph node.
+
 CACOFONI
-~~~~~~~~
+--------
 
 Adaptive secondary mirrors often have no focus for a calibration source, so
 their interaction matrix must be measured through the turbulence. CACOFONI
@@ -170,31 +195,6 @@ demodulation.
 
 ``examples/synthetic_shwfs/cacofoni_asm_example.py`` runs the whole sequence on
 a simulated slow mirror.
-
-Safety Watchdog
----------------
-
-While the loop is closed, each integrator waits at most ``watchdog_timeout``
-seconds (default 1.0) for a new ``signal`` frame. After that it declares the
-input stale, skips the iteration, logs a warning saying whether the signal's
-producer is still alive (stalled) or has exited, and applies
-``watchdog_action``:
-
-- ``hold`` (default): keep the last correction on the corrector and keep
-  waiting. The loop resumes by itself with the next frame.
-- ``open``: stop the loop. Start it again once the input is back.
-- ``flatten``: stop the loop and flatten the corrector.
-
-.. code-block:: yaml
-
-  loop:
-    watchdog_timeout: 0.5   # seconds; null or 0 disables the watchdog
-    watchdog_action: open
-
-``loop.safety_status()`` reports ``input_stale``, ``producer_alive``, the
-number of stale episodes, and human-readable ``alerts``. The manager includes
-it as ``safety`` in each component's status (soft and hard RTC), and the
-manager GUI shows alerts on the component's graph node.
 
 Modal Gains
 -----------
