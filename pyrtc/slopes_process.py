@@ -1316,6 +1316,11 @@ class SlopesProcess(Component):
         """
         Set the valid sub-aperture mask. Converts to boolean if not already
 
+        On a built SHWFS component, a mask with another number of valid slopes
+        changes the length of ``signal``, so both output streams are created
+        again. Components that read them, such as the loop, must then be built
+        again. Any change of the mask needs a new interaction matrix.
+
         Parameters
         ----------
         valid_sub_aps : numpy.ndarray
@@ -1323,7 +1328,34 @@ class SlopesProcess(Component):
         """
         component_logger = getattr(self, "logger", logger)
         try:
+            valid_sub_aps = np.asarray(valid_sub_aps)
+            # Without a signal stream the component is still being built.
+            live = self.wfs_type == "shwfs" and "signal" in self._stream_outputs
+            if self.wfs_type == "shwfs":
+                expected = tuple(np.shape(self.valid_sub_aps))
+                if valid_sub_aps.shape != expected:
+                    raise ValueError(
+                        f"valid_sub_aps has shape {valid_sub_aps.shape}; this SHWFS geometry "
+                        f"needs {expected}"
+                    )
+                if not valid_sub_aps.any():
+                    raise ValueError("valid_sub_aps leaves no valid sub-aperture")
             with self._signal_lock:
+                if live and not np.array_equal(self.valid_sub_aps, valid_sub_aps.astype(bool)):
+                    size = int(np.count_nonzero(valid_sub_aps))
+                    if (size,) != tuple(self.signal_shape):
+                        component_logger.warning(
+                            "The signal length changes from %s to %s; build the components "
+                            "that read it (the loop) again and take a new interaction matrix",
+                            self.signal_shape[0],
+                            size,
+                        )
+                        self._configure_signal_streams((size,), self.signal_2d_shape, rebuild=True)
+                        self.signal_size = size
+                    else:
+                        component_logger.warning(
+                            "The valid sub-apertures changed; take a new interaction matrix"
+                        )
                 self.valid_sub_aps = valid_sub_aps.astype(bool)
                 # In the stream's dtype, so publishing it needs no conversion.
                 self.cur_signal_2d = np.zeros(
@@ -1398,7 +1430,31 @@ class SlopesProcess(Component):
 
         return
 
-    def take_ref_slopes(self):
+    def _average_publications(self, stream_name, count, timeout):
+        """Average the next ``count`` writes of a stream, as float64 on the host.
+
+        Reads snapshots without consuming them, so the worker thread still
+        sees every frame.
+        """
+        stream = self._stream_object(stream_name)
+        after = int(stream.count)
+        accum = None
+        for index in range(count):
+            try:
+                publication = stream.read_after_publication(after, timeout=timeout)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"No new {stream_name!r} frame within {timeout} s ({index} of {count} "
+                    "received); are the WFS and slopes components running?"
+                ) from exc
+            after = int(publication.count)
+            frame = _host_array(publication.payload)
+            if accum is None:
+                accum = np.zeros(frame.shape, dtype=np.float64)
+            accum += frame
+        return accum / count
+
+    def take_ref_slopes(self, timeout=30.0):
         """
         Take reference slopes by averaging multiple slope measurements. Number of measurements
         set by ref_slope_count variable.
@@ -1408,8 +1464,17 @@ class SlopesProcess(Component):
         reference) are averaged. Each publication is a private snapshot, so
         the worker thread keeps running meanwhile. GPU-backed signal streams
         (torch tensors) are copied to the host.
+
+        If it fails or is interrupted, the previous reference is put back.
+
+        Parameters
+        ----------
+        timeout : float, optional
+            Longest wait for each frame, in seconds, before ``TimeoutError``.
+            ``None`` waits forever. Default is 30.
         """
         component_logger = getattr(self, "logger", logger)
+        previous = None
         try:
             count = int(self.ref_slope_count)
             if count < 1:
@@ -1417,27 +1482,22 @@ class SlopesProcess(Component):
             component_logger.info("Taking reference slopes using %s frames", count)
             # set_ref_slopes waits for any frame in flight, so every
             # publication after this count used the zero reference.
-            self.set_ref_slopes(np.zeros_like(self.ref_slopes))
-            stream = self._stream_object("signal")
-            after = int(stream.count)
-            accum = None
-            for _ in range(count):
-                publication = stream.read_after_publication(after)
-                after = int(publication.count)
-                frame = _host_array(publication.payload)
-                if accum is None:
-                    accum = np.zeros(frame.shape, dtype=np.float64)
-                accum += frame
-            accum /= count
+            previous = self.ref_slopes
+            self.set_ref_slopes(np.zeros_like(previous))
+            mean_signal = self._average_publications("signal", count, timeout)
             ref_slopes = self.compute_signal_2d(
-                accum.astype(self.signal_dtype),
+                mean_signal.astype(self.signal_dtype),
                 out=np.zeros(self.ref_slopes.shape, dtype=self.signal_dtype),
             )
             self.set_ref_slopes(ref_slopes)
+            previous = None
             component_logger.info("Completed reference slope acquisition")
         except Exception:
             component_logger.exception("Failed to take reference slopes")
             raise
+        finally:
+            if previous is not None:
+                self.set_ref_slopes(previous)
         return
 
     def set_ref_slopes(self, ref_slopes):
@@ -1863,22 +1923,22 @@ class SlopesProcess(Component):
         self._shwfs_reference_products(self._shwfs_threshold())
         component_logger.info("Set SHWFS reference image shape=%s", reference_image.shape)
 
-    def take_reference_image(self, count=None):
+    def take_reference_image(self, count=None, timeout=30.0):
         """
-        Average WFS frames into the SHWFS reference image.
+        Average the next WFS frames into the SHWFS reference image.
 
         Parameters
         ----------
         count : int, optional
             Number of frames to average. Defaults to ``ref_slope_count``.
+        timeout : float, optional
+            Longest wait for each frame, in seconds, before ``TimeoutError``.
+            ``None`` waits forever. Default is 30.
         """
         count = int(self.ref_slope_count if count is None else count)
         if count < 1:
             raise ValueError("count must be at least 1")
-        accum = np.zeros(self.image_shape, dtype=np.float64)
-        for _ in range(count):
-            accum += np.asarray(self.read_image(), dtype=np.float64)
-        self.set_reference_image(accum / count)
+        self.set_reference_image(self._average_publications("wfs", count, timeout))
 
     def save_reference_image(self, filename=""):
         """

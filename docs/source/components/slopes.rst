@@ -227,7 +227,10 @@ reference slopes:
   slopes.save_reference_image()   # to reference_image_file
   slopes.take_ref_slopes()
 
-It can also be loaded at start-up from ``reference_image_file`` or set with
+Both wait up to ``timeout`` seconds (default 30) for each frame, then raise
+``TimeoutError``. If taking reference slopes fails, the old ones stay in use.
+
+The reference image can also be loaded at start-up from ``reference_image_file`` or set with
 ``set_reference_image(image)``. Templates and reference positions are derived
 lazily and rebuilt when the threshold or search radius changes. Until a
 reference exists the ``correlation`` centroider publishes zero slopes and logs a

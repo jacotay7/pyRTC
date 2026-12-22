@@ -8,7 +8,7 @@ import pytest
 from scipy.special import erf
 
 from pyrtc import slopes_process as sp
-from testsupport import bare_component
+from testsupport import bare_component, frame_producer, private_stream
 from pyrtc.config_schema import read_system_config, validate_system_config
 from pyrtc.utils import ConfigValidationError
 
@@ -424,9 +424,14 @@ def test_correlation_centroider_reference_lifecycle(tmp_path, known_shifts, capl
     assert "no reference image" in caplog.text
 
     reference = _spot_image(N_REG, INT_N, np.zeros_like(known_shifts))
-    frames = iter([reference, reference])
-    proc.read_image = lambda block=True: next(frames)
-    proc.take_reference_image(count=2)
+    wfs = private_stream("wfs", reference.shape, np.float32)
+    proc.register_input_stream("wfs", wfs)
+    wfs.write(np.full(reference.shape, 1e6, dtype=np.float32))  # an old frame is not used
+    with pytest.raises(TimeoutError, match="0 of 2"):
+        proc.take_reference_image(count=2, timeout=0.05)
+    assert proc.reference_image is None
+    with frame_producer(wfs, [reference.astype(np.float32)]):
+        proc.take_reference_image(count=2)
     np.testing.assert_allclose(_signal(proc, image), _truth(known_shifts), atol=0.05)
 
     path = tmp_path / "shwfs_reference.npy"
