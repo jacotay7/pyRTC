@@ -180,7 +180,19 @@ Required keys depend on the component. For example, wavefront-corrector configs 
 Suggested First Run
 -------------------
 
-For a practical first run, use the synthetic Shack-Hartmann example described in :doc:`../examples/synthetic_shwfs`.
+``pyrtc-demo`` works right after ``pip install pyrtcao``. It starts a simulated
+Shack-Hartmann system, measures an interaction matrix, closes the loop and
+prints the residual. Its streams start with ``demo_``, so it does not disturb a
+running system. ``pyrtc-init my_system.yaml`` writes the config of that system
+for you to edit:
+
+.. code-block:: bash
+
+	pyrtc-demo --duration 20
+	pyrtc-init my_system.yaml
+	pyrtc-manager-gui my_system.yaml      # needs the gui extra
+
+To see how such a system is scripted, use the synthetic Shack-Hartmann example described in :doc:`../examples/synthetic_shwfs`.
 That path needs no hardware and no external simulator, but it still exercises the standard `WavefrontSensor -> SlopesProcess -> Loop -> WavefrontCorrector` chain and publishes the same viewer-friendly streams you will use later with real devices.
 
 After that, move to the OOPAO-based path in :doc:`../examples/pywfs` if you want a richer simulated optical model. OOPAO is not installed with pyrtc by default; install it with ``pip install pyrtcao[oopao]`` (see that page).
