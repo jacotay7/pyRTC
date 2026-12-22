@@ -173,7 +173,9 @@ pip install pyrtcao[specula]
 pip install pyrtcao[hcipy]         # HCIPy simulator backend
 pip install pyrtcao[genicam]       # Harvesters: GenICam camera adapters
 pip install pyrtcao[micromanager]  # pymmcore-plus: Micro-Manager camera adapters
-pip install pyrtcao[hardware]      # PI, Spinnaker (rotpy) and XIMEA SDKs for those adapters
+pip install pyrtcao[ximea]         # XIMEA camera adapter (ximea-py)
+pip install pyrtcao[spinnaker]     # Spinnaker camera adapter (rotpy; wheels for Python 3.10-3.11 only)
+pip install pyrtcao[pi]            # PI modulator (pipython)
 ```
 
 The ImageStreamIO bridge needs ImageStreamIO's Python module:
