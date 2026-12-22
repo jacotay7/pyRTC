@@ -228,7 +228,8 @@ Built-in predictors (:mod:`pyrtc.predictive`):
 - ``ar_kalman``: modal LQG. It fits an AR(2) model per mode (least squares,
   corrected for the measurement noise estimated from the spectrum's floor)
   and predicts with a steady-state Kalman filter. It suits vibrations and
-  other resonant disturbances.
+  other resonant disturbances. The static part of each mode is tracked as a
+  running mean over ``mean_frames`` (default 1000) and corrected in full.
 - ``least_squares``: a per-mode linear prediction filter over the last
   ``order`` POL samples (default 8), fitted by ridge regression.
 

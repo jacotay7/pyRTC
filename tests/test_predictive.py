@@ -115,6 +115,49 @@ def test_predictive_control_beats_the_best_integrator(kind, options):
     assert variance[1] < 1.1 * best[1]  # slow turbulence: no worse
 
 
+@pytest.mark.parametrize("kind", ["persistence", "ar_kalman", "least_squares"])
+def test_unfitted_predictors_are_persistence(kind):
+    """The loop records its fit data with the unfitted predictor, so it must correct."""
+    predictor = predictive.make_predictor({"type": kind, "horizon": 2}, 2)
+    for pol in ([5.0, 5.0], [1.0, -2.0]):
+        predictor.update(np.array(pol))
+        np.testing.assert_allclose(predictor.predict(), pol)
+
+    phi = np.ones((200, 2))
+    predictor = predictive.make_predictor({"type": kind, "horizon": 2}, 2)
+    residuals = []
+
+    def step(y, applied_now, last):
+        residuals.append(y)
+        predictor.update(y - applied_now)
+        return 0.7 * last - 0.3 * predictor.predict()
+
+    _closed_loop(phi, step, noise=0.0, warmup=0)
+    np.testing.assert_allclose(residuals[-1], 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize(("fit_offset", "run_offset"), [(20.0, 20.0), (0.0, 20.0)])
+def test_ar_kalman_corrects_the_static_part(fit_offset, run_offset):
+    """A fixed aberration is removed, also when it changes after the fit."""
+    phi = _disturbance(16000)
+    rng = np.random.default_rng(3)
+    model = predictive.ARKalmanPredictor(2, horizon=2)
+    model.fit(phi[:8000] + fit_offset + rng.normal(0.0, 0.5, (8000, 2)))
+    residual = []
+    truth = phi[8000:] + run_offset
+
+    def step(y, applied_now, last):
+        residual.append(truth[len(residual)] + applied_now)
+        model.update(y - applied_now)
+        return -model.predict()
+
+    _closed_loop(truth, step)
+    residual = np.array(residual)[4000:]
+    assert np.all(np.abs(residual.mean(axis=0)) < 0.1)  # was 3.0 on the vibration mode
+    with pytest.raises(ValueError, match="mean_frames"):
+        predictive.ARKalmanPredictor(1, mean_frames=0.5)
+
+
 def test_predictors_validate_inputs():
     with pytest.raises(ValueError, match="horizon"):
         predictive.PersistencePredictor(2, horizon=0)

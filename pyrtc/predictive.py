@@ -182,6 +182,11 @@ class ARKalmanPredictor(ModalPredictor):
     noise-corrected autocovariances. It then iterates the Riccati equation to
     a steady-state Kalman gain.
 
+    The AR model describes the disturbance about its mean, so the static part
+    (a fixed aberration) is tracked separately and predicted unchanged. The
+    model on its own would shrink it. Until :meth:`fit` runs, the predictor is
+    persistence.
+
     Parameters
     ----------
     num_modes : int
@@ -193,6 +198,9 @@ class ARKalmanPredictor(ModalPredictor):
         Default 0.1.
     noise_variance : float or array_like, optional
         Known measurement-noise variance per mode, instead of estimating it.
+    mean_frames : float
+        Averaging time, in frames, of the running mean that starts from the
+        mean of the fitted data. 0 keeps the fitted mean. Default 1000.
     """
 
     def __init__(
@@ -201,11 +209,15 @@ class ARKalmanPredictor(ModalPredictor):
         horizon: int = 2,
         noise_band: float = 0.1,
         noise_variance=None,
+        mean_frames: float = 1000,
     ) -> None:
         super().__init__(num_modes, horizon)
         if not 0 < noise_band < 1:
             raise ValueError("noise_band must be between 0 and 1")
+        if mean_frames != 0 and not mean_frames >= 1:
+            raise ValueError("mean_frames must be 0 or >= 1")
         self.noise_band = float(noise_band)
+        self._mean_rate = 1.0 / float(mean_frames) if mean_frames else 0.0
         self.noise_variance = (
             None
             if noise_variance is None
@@ -216,12 +228,16 @@ class ARKalmanPredictor(ModalPredictor):
         self.a1 = np.ones(self.num_modes)
         self.a2 = np.zeros(self.num_modes)
         self.drive_variance = np.ones(self.num_modes)
+        # With a1 = 1, a gain of 1 makes the unfitted filter persistence.
         self.kalman_gain = np.zeros((self.num_modes, 2))
+        self.kalman_gain[:, 0] = 1.0
+        self._fitted_mean = np.zeros(self.num_modes)
         self.reset()
 
     def fit(self, pol_history):
         history = self._history(pol_history, 64)
-        centred = history - history.mean(axis=0)
+        mean = history.mean(axis=0)
+        centred = history - mean
         n = centred.shape[0]
         r0 = np.mean(centred * centred, axis=0)
         r1 = np.mean(centred[1:] * centred[:-1], axis=0) * n / (n - 1)
@@ -255,6 +271,7 @@ class ARKalmanPredictor(ModalPredictor):
         self.a1, self.a2 = a1, a2
         self.drive_variance = drive
         self.fitted_noise_variance = noise
+        self._fitted_mean = mean
         self.kalman_gain = self._steady_state_gain(a1, a2, drive, np.maximum(noise, 1e-300))
         self.fitted = True
         self.reset()
@@ -299,6 +316,8 @@ class ARKalmanPredictor(ModalPredictor):
 
     def update(self, pol) -> None:
         y = np.asarray(pol, dtype=np.float64).reshape(self.num_modes)
+        self._mean = self._mean + self._mean_rate * (y - self._mean)
+        y = y - self._mean
         # Predict one step, then correct with the new measurement.
         predicted0 = self.a1 * self._state[:, 0] + self.a2 * self._state[:, 1]
         predicted = np.column_stack((predicted0, self._state[:, 0]))
@@ -309,10 +328,11 @@ class ARKalmanPredictor(ModalPredictor):
         current, previous = self._state[:, 0].copy(), self._state[:, 1].copy()
         for _ in range(self.horizon):
             current, previous = self.a1 * current + self.a2 * previous, current
-        return current
+        return current + self._mean
 
     def reset(self) -> None:
         self._state = np.zeros((self.num_modes, 2))
+        self._mean = self._fitted_mean.copy()
 
 
 @register_predictor("least_squares")
