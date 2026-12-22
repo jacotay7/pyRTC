@@ -295,6 +295,6 @@ scaling, cast, multiply, rescale) where a plain fp32 matrix issues one.
 Captured in a CUDA graph, the 32x32 fp16 ``matvec`` takes 60 us on the A400
 against 103 us for fp32. On small systems the CPU-side dispatch cost sets the
 time, so keep them in fp32.
-``python -m benchmarks.core_compute_bench`` reports
+``pyrtc-core-bench`` reports
 ``loop.leak_integrator_gpu_float16`` and ``_bfloat16`` next to fp32.
 

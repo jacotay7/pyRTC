@@ -248,7 +248,7 @@ warning once.
     # wcog_spot_fwhm: 3.0
 
 Cost relative to ``cog`` (single core, one frame of spots in read noise, on
-an Arm Neoverse-N1; ``benchmarks/core_compute_bench.py`` reports absolute
+an Arm Neoverse-N1; ``pyrtc-core-bench`` reports absolute
 timings as ``slopes.compute_slopes_shwfs_*_numba``):
 
 .. list-table::

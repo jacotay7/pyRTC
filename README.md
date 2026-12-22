@@ -35,7 +35,7 @@ Two different things are reported here, and they should not be confused:
 These measurements were captured on the current GPU-enabled host with the closed-loop synthetic benchmark harness:
 
 ```bash
-python -m benchmarks.ao_loop_bench --output benchmarks/readme_benchmark_report.json --iterations 300 --warmup 30 --system-sizes 10 20 60
+pyrtc-ao-loop-bench --output benchmarks/readme_benchmark_report.json --iterations 300 --warmup 30 --system-sizes 10 20 60
 python benchmarks/readme_benchmark_table.py --report benchmarks/readme_benchmark_report.json --output benchmarks/readme_benchmark_table.md
 ```
 

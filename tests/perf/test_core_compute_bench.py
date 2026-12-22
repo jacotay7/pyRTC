@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from benchmarks import core_compute_bench
+from pyrtc.scripts import core_compute_bench
 
 
 REQUIRED_CPU_KERNELS = [
