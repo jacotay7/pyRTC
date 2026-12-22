@@ -99,6 +99,22 @@ def test_open_failure_reports_the_sdk_error(bmc):
         bmc.BMCDM(_conf())
 
 
+def test_mirror_is_closed_when_it_cannot_be_read_or_driven(bmc, monkeypatch):
+    def _refuse(self, *args):
+        raise RuntimeError("link lost")
+
+    dm = bmc.BMCDM(_conf())
+    monkeypatch.setattr(_BmcDm, "send_data", _refuse)
+    dm.close()
+    assert _BmcDm.instances[-1].closed
+
+    monkeypatch.setattr(_BmcDm, "num_actuators", _refuse)
+    with pytest.raises(RuntimeError, match="link lost") as error:
+        bmc.BMCDM(_conf())
+    assert _BmcDm.instances[-1].closed
+    del error
+
+
 def test_layout_file_must_match_the_mirror(bmc, tmp_path):
     path = tmp_path / "layout.npy"
     np.save(path, np.ones((10, 10), dtype=bool))

@@ -8,6 +8,7 @@ interact with the device through the standard ``WavefrontSensor`` interface.
 
 import time
 
+from pyrtc.hardware import release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.wavefront_sensor import WavefrontSensor
@@ -60,6 +61,7 @@ class XIMEAWFS(WavefrontSensor):
             self.logger.info("Initialized XIMEA wavefront sensor serial=%s", conf["serial"])
         except Exception:
             logger.exception("Failed to initialize XIMEA wavefront sensor")
+            self.close()
             raise
 
         return
@@ -145,13 +147,11 @@ class XIMEAWFS(WavefrontSensor):
         finally:
             cam = getattr(self, "cam", None)
             if cam is not None:
-                try:
-                    time.sleep(1e-1)
-                    cam.stop_acquisition()
-                    cam.close_device()
-                    component_logger.info("Closed XIMEA wavefront sensor")
-                except Exception:
-                    component_logger.exception("Failed while closing XIMEA wavefront sensor")
+                time.sleep(1e-1)
+                release_device(
+                    component_logger, "the XIMEA camera", cam.stop_acquisition, cam.close_device
+                )
+                component_logger.info("Closed XIMEA wavefront sensor")
 
         return
 

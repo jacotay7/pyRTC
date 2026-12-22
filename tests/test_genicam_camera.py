@@ -194,6 +194,19 @@ def test_wfs_opens_configures_and_grabs(genicam):
     assert acquirer.destroyed and harvester.was_reset
 
 
+def test_failed_setup_and_failed_stop_still_release_the_camera(genicam, monkeypatch):
+    def _stop(self):
+        raise RuntimeError("device unplugged")
+
+    monkeypatch.setattr(_Acquirer, "stop", _stop)
+    # Holding the exception keeps the component alive, so __del__ cannot help.
+    with pytest.raises(AttributeError, match="NotANode") as error:
+        genicam.GenICamWFS(_wfs_conf(node_settings={"NotANode": 1}))
+    harvester = _Harvester.instances[-1]
+    assert harvester.acquirers[-1].destroyed and harvester.was_reset
+    del error
+
+
 def test_device_index_and_unknown_nodes(genicam):
     wfs = genicam.GenICamWFS(_wfs_conf(device_index=1))
     try:

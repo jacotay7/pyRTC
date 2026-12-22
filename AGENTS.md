@@ -124,7 +124,9 @@ aliases.
 
   Vendor SDKs are optional and may be missing. New adapters import them
   inside `__init__` (`require_optional`), not at module load, so the module
-  imports and documents without the SDK. Camera frames come as
+  imports and documents without the SDK. A constructor that fails after
+  opening the device must call `self.close()`, and `close()` must run every
+  teardown step even when one fails (`pyrtc.hardware.release_device`). Camera frames come as
   `(Height, Width)`, the shape of pyrtc's image streams, so publish them
   without transposing (#162). Test a new camera adapter's orientation with
   `testsupport.assert_wfs_follows_camera_axes` (a hot pixel and a spot shift

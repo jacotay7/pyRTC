@@ -39,6 +39,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from pyrtc.hardware import release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
@@ -176,18 +177,12 @@ class _GenICamDevice:
         self._set_node("OffsetY", top)
 
     def _close_genicam(self) -> None:
-        acquirer = getattr(self, "_acquirer", None)
-        if acquirer is not None:
-            try:
-                acquirer.stop()
-                acquirer.destroy()
-            except Exception:
-                self.logger.exception("Failed while closing the GenICam camera")
-            self._acquirer = None
-        harvester = getattr(self, "_harvester", None)
+        acquirer, self._acquirer = getattr(self, "_acquirer", None), None
+        harvester, self._harvester = getattr(self, "_harvester", None), None
+        steps = [] if acquirer is None else [acquirer.stop, acquirer.destroy]
         if harvester is not None:
-            harvester.reset()
-            self._harvester = None
+            steps.append(harvester.reset)
+        release_device(getattr(self, "logger", logger), "the GenICam camera", *steps)
 
 
 class GenICamWFS(_GenICamDevice, WavefrontSensor):
@@ -197,7 +192,11 @@ class GenICamWFS(_GenICamDevice, WavefrontSensor):
 
     def __init__(self, conf):
         super().__init__(conf)
-        self._open_genicam(conf)
+        try:
+            self._open_genicam(conf)
+        except Exception:
+            self.close()
+            raise
 
     def expose(self):
         self.data = self._grab()
@@ -217,7 +216,11 @@ class GenICamScienceCamera(_GenICamDevice, ScienceCamera):
 
     def __init__(self, conf):
         super().__init__(conf)
-        self._open_genicam(conf)
+        try:
+            self._open_genicam(conf)
+        except Exception:
+            self.close()
+            raise
 
     def expose(self):
         self.data = self._grab()

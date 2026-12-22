@@ -42,5 +42,21 @@ def __getattr__(name):
     return value
 
 
+def release_device(component_logger, device, *steps):
+    """Run each teardown step of a device, even when an earlier one fails.
+
+    A camera whose acquisition never started, or that was unplugged, refuses
+    to stop; it must still be closed, or it stays locked until the process
+    exits. Failures are logged, not raised.
+    """
+    for step in steps:
+        try:
+            step()
+        except Exception as exc:
+            component_logger.warning(
+                "Closing %s: %s failed: %s", device, getattr(step, "__name__", step), exc
+            )
+
+
 def __dir__():
     return sorted(set(globals()) | set(__all__))
