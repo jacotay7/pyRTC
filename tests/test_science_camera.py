@@ -80,6 +80,9 @@ def test_science_camera_default_files_plot_and_error_paths(monkeypatch, tmp_path
     with pytest.raises(ValueError, match="No model PSF filename provided"):
         cam.save_model_psf()
 
+    with pytest.raises(ValueError, match="long-exposure PSF is empty"):
+        cam.take_model_psf()
+
     frame = np.arange(16, dtype=np.int32).reshape(4, 4)
     cam.psf_short.write(frame)
     fig = cam.plot()
@@ -90,10 +93,10 @@ def test_science_camera_default_files_plot_and_error_paths(monkeypatch, tmp_path
     assert np.array_equal(cam.model, np.ones((4, 4), dtype=np.float64) * 5)
 
     # The first frame (possibly subtracted with the old dark) is discarded.
-    frames = [np.full((4, 4), value, dtype=np.int32) for value in (100, 2, 4)]
+    frames = [np.full((4, 4), value, dtype=np.int32) for value in (100, 2, 5)]
     cam.read = lambda block=True: frames.pop(0)
     cam.take_dark()
-    assert np.all(cam.dark == 3)
+    assert np.all(cam.dark == 4)  # rint(3.5)
 
 
 def test_science_camera_setter_and_load_error_paths(monkeypatch):

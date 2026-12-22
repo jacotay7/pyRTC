@@ -90,7 +90,13 @@ class ALPAODM(WavefrontCorrector):
             DM = _load_alpao_dm_class(conf.get("sdk_path"))
             self.dm = DM(self.serial)
             self.CAP = self.command_cap
+            configured = self.num_actuators
             self.num_actuators = int(self.dm.Get("NBOfActuator"))
+            if configured != self.num_actuators:
+                raise ValueError(
+                    f"num_actuators is {configured}, but ALPAO mirror {self.serial} "
+                    f"has {self.num_actuators}"
+                )
 
             layout = self.generate_layout()
             self.set_layout(layout)

@@ -374,7 +374,8 @@ class ScienceCamera(Component):
             for _ in range(self.dark_count):
                 dark += self.read().astype(np.float64)
             dark /= self.dark_count
-            self.set_dark(dark)
+            # set_dark casts to an integer type, which would round down.
+            self.set_dark(np.rint(dark))
             self.logger.info("Completed science camera dark frame acquisition")
         except Exception:
             logger.exception("Failed to acquire science camera dark frame")
@@ -469,7 +470,13 @@ class ScienceCamera(Component):
         Capture the current long exposure PSF as the model PSF.
         """
         try:
-            self.model = self.read_long()
+            model = self.read_long()
+            if not np.any(model):
+                raise ValueError(
+                    "The long-exposure PSF is empty; start the science camera and wait for "
+                    "one integration before taking the model PSF"
+                )
+            self.model = model
             self.logger.info("Captured model PSF from current long-exposure image")
         except Exception:
             logger.exception("Failed to capture model PSF")

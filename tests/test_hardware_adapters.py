@@ -51,13 +51,13 @@ def test_ximea_wfs_init_and_controls(monkeypatch):
 
     conf = {
         "name": "wfs",
-        "serial": "123",
+        "serial": 123,  # as YAML reads an unquoted serial number
         "width": 8,
         "height": 8,
         "dark_count": 1,
         "functions": [],
         "bit_depth": 16,
-        "binning": 2,
+        "binning": 4,
         "exposure": 100,
         "left": 1,
         "top": 2,
@@ -67,6 +67,7 @@ def test_ximea_wfs_init_and_controls(monkeypatch):
     cam = module.XIMEAWFS(conf)
     assert cam.cam.opened == ("XI_OPEN_BY_SN", "123")
     assert cam.cam.started is True
+    assert cam.cam.params["downsampling"] == "XI_DWN_4x4"
     assert cam.cam.params["width"] == 8
     assert cam.cam.params["height"] == 8
     assert cam.cam.params["offset_x"] == 1
@@ -515,6 +516,9 @@ def test_alpao_dm_init_and_layout(monkeypatch, tmp_path):
         "floating_actuators_file": str(floating_file),
         "functions": [],
     }
+
+    with pytest.raises(ValueError, match="num_actuators is 100, but .* has 97"):
+        module.ALPAODM({**conf, "num_actuators": 100})
 
     dm = module.ALPAODM(conf)
     assert dm.layout.shape == (11, 11)
