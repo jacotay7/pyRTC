@@ -45,8 +45,8 @@ See below for how to launch a hard-RTC equivalent.
   confSlopes = {
     "type": "SHWFS",
     "signal_type": "slopes",
-    "ref_slopes_file": "", #"/home/whetstone/pyrtc/examples/sharp_lab/calib/ref.npy",
-    "valid_sub_aps_file": "", #"/home/whetstone/pyrtc/examples/sharp_lab/calib/valid_sub_aps.npy",
+    "ref_slopes_file": "", #"calib/ref.npy",
+    "valid_sub_aps_file": "", #"calib/valid_sub_aps.npy",
     "sub_ap_spacing": 16,
     "sub_ap_offset_x": 0,
     "sub_ap_offset_y": 0,
@@ -101,8 +101,8 @@ See above for how to launch a soft-RTC equivalent.
   slopes:
     type: SHWFS
     signal_type: slopes
-    ref_slopes_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/ref.npy"
-    valid_sub_aps_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/valid_sub_aps.npy"
+    ref_slopes_file: "calib/ref.npy"
+    valid_sub_aps_file: "calib/valid_sub_aps.npy"
     sub_ap_spacing: 16
     sub_ap_offset_x: 8
     sub_ap_offset_y: 4

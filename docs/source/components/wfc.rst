@@ -184,9 +184,9 @@ See above for how to launch a soft-RTC equivalent.
     serial: "BAX118"
     num_actuators: 97
     num_modes: 94
-    flat_file: "./examples/sharp_lab/calib/wfc_shape.npy"
-    save_file: "./examples/sharp_lab/calib/wfc_shape.npy"
-    m2c_file: "./examples/sharp_lab/calib/m2c_kl.npy" 
+    flat_file: "calib/wfc_shape.npy"
+    save_file: "calib/wfc_shape.npy"
+    m2c_file: "calib/m2c_kl.npy" 
     affinity: 5
     command_cap: 0.8
     frame_delay: 0

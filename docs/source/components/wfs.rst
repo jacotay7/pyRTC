@@ -96,7 +96,7 @@ See above for how to launch a soft-RTC equivalent.
     width: 400 
     height: 400 
     dark_count: 2000
-    dark_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/dark.npy"
+    dark_file: "calib/dark.npy"
     affinity: 3
     functions:
     - expose

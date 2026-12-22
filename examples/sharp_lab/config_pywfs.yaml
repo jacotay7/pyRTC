@@ -7,7 +7,7 @@ loop:
   affinity: 2
   delay: 2
   im_method: push-pull
-  im_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/IM_PYWFS.npy"
+  im_file: "calib/IM_PYWFS.npy"
   p_gain: 0.28
   i_gain: 0.066
   d_gain: 0.078
@@ -41,7 +41,7 @@ wfs:
   width: 192 
   height: 192 
   dark_count: 2000
-  dark_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/darkPyWFS.npy"
+  dark_file: "calib/darkPyWFS.npy"
   affinity: 3
   # gpu_device: 0
   class_name: XIMEAWFS
@@ -61,8 +61,8 @@ wfs:
 slopes:
   type: PYWFS
   signal_type: slopes
-  valid_sub_aps_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/validSubApsPyWFS.npy"
-  ref_slopes_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/refPyWFS.npy"
+  valid_sub_aps_file: "calib/validSubApsPyWFS.npy"
+  ref_slopes_file: "calib/refPyWFS.npy"
   flat_norm: True
   pupils_radius: 32 #64
   # gpu_device: 0
@@ -88,9 +88,9 @@ wfc:
   serial: "BAX118"
   num_actuators: 97
   num_modes: 94
-  flat_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/wfcShapePyWFS.npy"
-  save_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/wfcShapePyWFS.npy"
-  m2c_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/m2c_kl.npy" 
+  flat_file: "calib/wfcShapePyWFS.npy"
+  save_file: "calib/wfcShapePyWFS.npy"
+  m2c_file: "calib/m2c_kl.npy" 
   floating_actuators_file: ""
   floating_influence_radius: 1
   affinity: 5
@@ -116,8 +116,8 @@ psf:
   width: 128
   height: 128
   dark_count: 2000
-  dark_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/psfDark_PyWFS.npy"
-  model_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/modelPSF_PyWFS.npy"
+  dark_file: "calib/psfDark_PyWFS.npy"
+  model_file: "calib/modelPSF_PyWFS.npy"
   integration: 5000
   affinity: 6
   class_name: SpinnakerScienceCamera
@@ -179,11 +179,11 @@ modulator:
 manager:
   mode: soft-rtc
   component_classes:
-    modulator: pyrtc.hardware.pi_modulator
+    modulator: pyrtc.hardware.PIModulator
     wfs: pyrtc.hardware.XIMEAWFS
     slopes: pyrtc.slopes_process.SlopesProcess
     loop: pyrtc.loop.Loop
-    wfc: pyrtc.hardware.alpao_dm
+    wfc: pyrtc.hardware.ALPAODM
     psf: pyrtc.hardware.SpinnakerScienceCamera
   component_files:
     modulator: ../../pyrtc/hardware/pi_modulator.py

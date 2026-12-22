@@ -7,7 +7,7 @@ loop:
   affinity: 2
   delay: 2
   im_method: push-pull
-  im_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/IM.npy"
+  im_file: "calib/IM.npy"
   p_gain: 0.28
   i_gain: 0.066
   d_gain: 0.078
@@ -41,7 +41,7 @@ wfs:
   width: 400 
   height: 400 
   dark_count: 2000
-  dark_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/dark.npy"
+  dark_file: "calib/dark.npy"
   affinity: 3
   class_name: XIMEAWFS
   input_streams: {}
@@ -54,8 +54,8 @@ wfs:
 slopes:
   type: SHWFS
   signal_type: slopes
-  ref_slopes_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/ref.npy"
-  valid_sub_aps_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/valid_sub_aps.npy"
+  ref_slopes_file: "calib/ref.npy"
+  valid_sub_aps_file: "calib/valid_sub_aps.npy"
   sub_ap_spacing: 15.54 #7.78
   sub_ap_offset_x: 13
   sub_ap_offset_y: 3
@@ -85,7 +85,7 @@ slopes:
 #   width: 192
 #   height: 192
 #   dark_count: 1000
-#   dark_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/dark.npy"
+#   dark_file: "calib/dark.npy"
 #   affinity: 12
 #   flat_norm: True
 #   pupils:
@@ -102,9 +102,9 @@ wfc:
   serial: "BAX118"
   num_actuators: 97
   num_modes: 94
-  flat_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/wfc_shape.npy"
-  save_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/wfc_shape.npy"
-  m2c_file:  "/home/whetstone/pyrtc/examples/sharp_lab/calib/m2c_kl.npy" 
+  flat_file: "calib/wfc_shape.npy"
+  save_file: "calib/wfc_shape.npy"
+  m2c_file:  "calib/m2c_kl.npy" 
   floating_actuators_file: ""
   floating_influence_radius: 1
   affinity: 5
@@ -129,8 +129,8 @@ psf:
   width: 128
   height: 128
   dark_count: 2000
-  dark_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/psfDark.npy"
-  model_file: "/home/whetstone/pyrtc/examples/sharp_lab/calib/model_psf.npy"
+  dark_file: "calib/psfDark.npy"
+  model_file: "calib/model_psf.npy"
   integration: 1
   affinity: 6
   class_name: SpinnakerScienceCamera
@@ -195,7 +195,7 @@ manager:
     wfs: pyrtc.hardware.XIMEAWFS
     slopes: pyrtc.slopes_process.SlopesProcess
     loop: pyrtc.loop.Loop
-    wfc: pyrtc.hardware.alpao_dm
+    wfc: pyrtc.hardware.ALPAODM
     psf: pyrtc.hardware.SpinnakerScienceCamera
   component_files:
     wfs: ../../pyrtc/hardware/ximea_wfs.py
