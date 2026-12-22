@@ -92,7 +92,10 @@ Interaction-Matrix Calibration
 - ``hadamard``: all modes are poked at once with ``+/-poke_amp`` Hadamard
   patterns and the IM is demultiplexed. For the same number of frames, white
   sensor noise in the IM drops by about ``sqrt(num_modes)``.
-- ``docrime``: random-perturbation calibration.
+- ``docrime``: random-perturbation calibration. Each signal frame is correlated
+  with the command sent ``delay`` frames earlier. By default (``delay: 0``) that
+  lag is the round trip ``check_round_trip()`` measured. If you set it, it must
+  match the pipeline: at a wrong lag the IM is noise.
 
 After each poke, ``im_settle_frames`` frames (default 1) are discarded before
 ``num_iters_im`` frames are averaged, so frames exposed while the corrector was
