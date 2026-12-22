@@ -82,6 +82,20 @@ def test_telemetry_session_to_aotpy_maps_synthetic_streams(monkeypatch, tmp_path
     assert len(system.scoring_cameras) == 2
     assert system.wavefront_sensors[0].measurements.data.shape == (2, 2, 2)
     assert system.loops[0].commands.data.shape == (2, 2)
+    # Counted here, because these streams carry no frame ids.
+    assert list(system.loops[0].time.frame_numbers) == [0, 1]
+
+
+def test_processed_streams_are_preferred_whatever_their_order():
+    names = ["wfs_raw", "wfs", "signal_2d", "signal", "wfc_2d", "wfc"]
+    for order in (names, names[::-1]):
+        roles = aotpy_export._classify_streams({"streams": [{"name": name} for name in order]})
+        assert (roles["wfs"], roles["signal"], roles["wfc"]) == ("wfs", "signal", "wfc")
+        assert roles["unmapped"] == []
+
+    for name in ("wfs_raw", "wfsRaw"):  # pyrtc 1.x used the second
+        roles = aotpy_export._classify_streams({"streams": [{"name": name}]})
+        assert roles["wfs"] == name
 
 
 def test_generic_signal_from_an_image_reconstructor_is_not_split_into_slopes(monkeypatch, tmp_path):
@@ -142,6 +156,8 @@ def test_ring_buffer_dump_exports_to_aotpy(monkeypatch, tmp_path):
     assert system.name == "Ring Export"
     assert system.wavefront_sensors[0].measurements.data.shape == (2, 2, 2)
     assert system.loops[0].commands.data.shape == (2, 2)
+    # The recorded frame ids, so frames can be matched across streams.
+    assert list(system.loops[0].time.frame_numbers) == [2, 3]
 
 
 @pytest.mark.skipif(
