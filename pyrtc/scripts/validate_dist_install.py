@@ -48,15 +48,21 @@ def python_in_venv(venv_dir: Path) -> Path:
 
 
 def build_validation_commands(venv_dir: Path, wheel_path: Path) -> list[list[str]]:
-    """Construct the commands used to verify a built wheel in a fresh venv."""
+    """Construct the commands used to verify a built wheel in a fresh venv.
+
+    The checks run with ``-I``: without it Python looks in the current directory
+    first: pip then finds the build metadata in a checkout and skips the wheel as
+    already installed, and the checks import the checkout.
+    """
 
     python_exe = str(python_in_venv(venv_dir))
     return [
         [sys.executable, "-m", "venv", str(venv_dir)],
-        [python_exe, "-m", "pip", "install", "--upgrade", "pip"],
-        [python_exe, "-m", "pip", "install", str(wheel_path)],
+        [python_exe, "-I", "-m", "pip", "install", "--upgrade", "pip"],
+        [python_exe, "-I", "-m", "pip", "install", str(wheel_path)],
         [
             python_exe,
+            "-I",
             "-c",
             (
                 "import importlib.metadata as md; "
@@ -68,7 +74,7 @@ def build_validation_commands(venv_dir: Path, wheel_path: Path) -> list[list[str
                 "assert tops == {'pyrtc'}, f'the wheel installs other packages: {tops}'"
             ),
         ],
-        [python_exe, "-m", "pyrtc.scripts.core_compute_bench", "--help"],
+        [python_exe, "-I", "-m", "pyrtc.scripts.core_compute_bench", "--help"],
     ]
 
 

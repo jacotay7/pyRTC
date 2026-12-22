@@ -33,7 +33,7 @@ def test_init_writes_a_config_that_starts_anywhere(tmp_path, monkeypatch):
 
 
 def test_config_is_found_in_an_installed_wheel(tmp_path, monkeypatch):
-    checkout = Path(demo.pyrtc.__file__).resolve().parents[1]
+    checkout = Path(__file__).resolve().parents[1]
     expected = demo.load_example_config()
 
     class _File(type(Path())):
