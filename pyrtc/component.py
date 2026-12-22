@@ -158,7 +158,8 @@ class Component:
         self._resumed = set()
         # Thread id -> lock held by that worker during each call.
         self._worker_locks = {}
-        self._stopped_at = 0.0
+        # Stream name -> write count when stop() was called.
+        self._counts_at_stop = {}
         self.section_name = conf.get("_sectionName")
         self.system_streams = dict(conf.get("_systemStreams", {}))
         self._stream_inputs = {}
@@ -348,7 +349,12 @@ class Component:
                 publication = stream.read_after_publication(consumed, timeout=wait, out=out)
                 # A frame from before stop() is still processed (it may be the
                 # flat that was just sent to a corrector), a later one is not.
-                if self.running or not in_worker or publication.write_time <= self._stopped_at:
+                # Counts, not times: a frame can share a clock tick with stop().
+                if (
+                    self.running
+                    or not in_worker
+                    or publication.count <= self._counts_at_stop.get(name, 0)
+                ):
                     return publication
                 raise ComponentStoppedError(name)
             except TimeoutError:
@@ -643,7 +649,12 @@ class Component:
         """
         component_logger = getattr(self, "logger", logger)
         try:
-            self._stopped_at = time.time()
+            if not getattr(self, "_closed", False):
+                self._counts_at_stop = {
+                    name: getattr(stream, "count", 0)
+                    for registry in (self._stream_outputs, self._stream_inputs)
+                    for name, stream in list(registry.items())
+                }
             self.running = False
             # close() has its own wait.
             if not getattr(self, "_closed", False):

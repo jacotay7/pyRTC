@@ -385,7 +385,13 @@ def _relay(**kwargs):
     return source, target, RelayComponent(source, target, **kwargs)
 
 
-def test_stop_lets_no_later_frame_through():
+@pytest.mark.parametrize("coarse_clock", [False, True])
+def test_stop_lets_no_later_frame_through(coarse_clock, monkeypatch):
+    if coarse_clock:
+        # On Windows a frame can carry the same time as stop().
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+        monkeypatch.setattr(time, "time_ns", lambda: int(now * 1e9))
     source, target, comp = _relay()
     comp.start()
     target.wait_for_count(after=0, timeout=5.0)  # the worker now waits for input
