@@ -5,6 +5,7 @@ from a private pyshmem stream. They skip when qtpy or a Qt6 binding (PySide6
 or PyQt6) is not installed, as in the default CI test install.
 """
 
+import copy
 import importlib.util
 import os
 from pathlib import Path
@@ -255,3 +256,31 @@ def test_graph_node_shows_safety_alerts(qapp):
     )
     assert calm.state_item.text() == "RUNNING"
     assert calm.toolTip() == ""
+
+
+@requires_qt6
+def test_manager_gui_apply_sends_only_edited_fields(qapp, tmp_path, monkeypatch):
+    from pyrtc.gui import main_window
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        main_window.ManagerMainWindow, "_show_error", lambda _self, title, exc: pytest.fail(title)
+    )
+    window = main_window.ManagerMainWindow(
+        config_path=str(SYNTHETIC_CONFIG_PATH), refresh_ms=60_000
+    )
+    try:
+        before = copy.deepcopy(window.adapter.config)
+        for section in ("wfs", "slopes", "loop", "wfc", "psf"):
+            window._select_section_from_canvas(section)
+            window._apply_selected_component()
+        assert window.adapter.config == before
+        window.adapter.validate()
+
+        window._select_section_from_canvas("loop")
+        window._field_inputs["conditioning"].setText("25")
+        window._apply_selected_component()
+        assert window.adapter.config["loop"]["conditioning"] == 25.0
+    finally:
+        window.close()
+        _process_events(qapp)

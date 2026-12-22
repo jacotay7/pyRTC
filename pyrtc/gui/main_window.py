@@ -88,7 +88,7 @@ except ImportError as exc:
 from pyrtc.logging_utils import get_logger
 from pyrtc.component_descriptors import list_component_descriptors
 
-from .manager_adapter import ManagerAdapter
+from .manager_adapter import ManagerAdapter, format_parameter_value
 from .models import GraphEdgeModel, GraphNodeModel, GraphSnapshot
 from .theme import build_main_window_stylesheet, get_theme
 
@@ -705,7 +705,7 @@ class ManagerMainWindow(QMainWindow):
         self.selected_section: str | None = None
         self._blink_on = False
         self._field_inputs = {}
-        self._field_types = {}
+        self._field_texts = {}
         self._function_buttons = []
         self._inspector_section: str | None = None
         self._updating_mode_selector = False
@@ -1327,7 +1327,7 @@ class ManagerMainWindow(QMainWindow):
         while self.form_layout.rowCount():
             self.form_layout.removeRow(0)
         self._field_inputs = {}
-        self._field_types = {}
+        self._field_texts = {}
 
     def _clear_function_buttons(self) -> None:
         while self.functions_layout.count():
@@ -1361,11 +1361,12 @@ class ManagerMainWindow(QMainWindow):
             f"state={status.get('state', '-')}  mode={status.get('mode', '-')}  restart={status.get('restart_policy', '-')}"
         )
         for row in rows:
-            editor = QLineEdit("" if row["value"] is None else str(row["value"]))
+            text = format_parameter_value(row["value"])
+            editor = QLineEdit(text)
             editor.setToolTip(row["description"])
             self.form_layout.addRow(f"{row['name']} ({row['type']})", editor)
             self._field_inputs[row["name"]] = editor
-            self._field_types[row["name"]] = row["type"]
+            self._field_texts[row["name"]] = text
 
         self.functions_empty_state.setVisible(not functions)
         self.inspector_tabs.setTabEnabled(0, True)
@@ -1399,9 +1400,16 @@ class ManagerMainWindow(QMainWindow):
     def _apply_selected_component(self) -> None:
         if not self.selected_section:
             return
+        edited = {
+            name: editor.text()
+            for name, editor in self._field_inputs.items()
+            if editor.text() != self._field_texts[name]
+        }
+        if not edited:
+            self.statusBar().showMessage("No changes to apply", 3000)
+            return
         try:
-            for name, editor in self._field_inputs.items():
-                self.adapter.set_parameter(self.selected_section, name, editor.text())
+            self.adapter.set_parameters(self.selected_section, edited)
         except Exception as exc:
             self._show_error("Parameter update failed", exc)
             return
