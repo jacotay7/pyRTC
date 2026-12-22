@@ -17,6 +17,110 @@ All notable changes to `pyrtcao` will be documented in this file.
   `im_closed_loop_gain`, `im_transfer_function`. Example:
   `examples/synthetic_shwfs/cacofoni_asm_example.py`.
 - `SyntheticSHWFS` takes `dm_time_constant_s`, a first-order corrector lag.
+- `Loop.reset_controller()` clears the PID state and the commands that
+  `predictive_integrator` remembers.
+- `ar_kalman` predictor option `mean_frames` (default 1000): the averaging
+  time of the static part of each mode. 0 keeps the mean of the fitted data.
+- `Loop.start_closed_loop_docrime()` and `stop_closed_loop_docrime()`: measure
+  the interaction matrix while the loop runs, then call `solve_docrime()`,
+  which now also returns the matrix.
+- `SlopesProcess.take_valid_sub_aps(flux_fraction=0.5)` measures the valid
+  SHWFS sub-apertures from the flux in the WFS image and sets the mask. Save
+  it with `save_valid_sub_aps()`.
+- **`HardwareLauncher.raise_errors` and keyword arguments for `run()`.** Set
+  `raise_errors = True` to get a `pyrtc.rpc.RpcError` instead of `-1` from a
+  failed hard-RTC request. Failed requests are now also logged.
+  `run("save", 100, unique_str="dark")` passes keyword arguments on.
+- **`manager.launch_timeout`** (default 120 s) limits how long the manager waits
+  for a hard-RTC child process to come up and start its component.
+- **Counters in `manager.status()`.** Each component reports `counters`: calls,
+  failures and last-call age per worker function, and frames read, frames
+  skipped and last-frame age per input stream. They show which stage of a
+  pipeline drops frames. `Component.counters()` returns them directly.
+- **Any component can run as a hard-RTC process.** The manager starts children
+  from their config section, so telemetry, custom sections and classes that
+  share a file work, and adapters need no `__main__` block. `pyrtc-component -s
+  SECTION -c CONFIG -p PORT` runs one component by hand.
+- **`tiptilt_xy` stream (#237).** The science camera publishes the
+  `[x, y]` offset of the PSF from the model PSF, in pixels, next to its length
+  in `tiptilt`. If a config renames the science camera's streams, rename this
+  one too.
+- **Line and history panels in `pyrtc-view`.** 1-D streams open as line plots
+  and scalars such as `strehl` as a 30-second history. *Settings > Display*
+  switches a panel between image, line plot and history (RMS for arrays).
+- A guide page for the viewer and the manager GUI.
+- **`pyrtc-demo` and `pyrtc-init`.** After `pip install pyrtcao`,
+  `pyrtc-demo` runs a simulated adaptive-optics loop, and `pyrtc-init FILE`
+  writes its config as a starting point for your own system.
+
+### Changed
+
+- The ALPAO adapter defaults `command_cap` to 1, the mirror's full stroke.
+- `SlopesProcess.take_ref_slopes` and `take_reference_image` raise
+  `TimeoutError` when no frame arrives for `timeout` seconds (default 30)
+  instead of waiting forever. `take_reference_image` uses only frames
+  published after the call.
+- `TorchImageReconstructor` explains what to do when a TorchScript
+  `model_file` is used with a torch release that dropped `torch.jit.load`
+  (seen with 2.16). `.pt2` files work with every supported release.
+- **RPC protocol version 2.** Requests and replies carry an id. Launcher and
+  child must use the same pyrtc version. Setting an integer property to a
+  fractional value, or an array property to another shape, is now refused.
+- **A busy hard-RTC port is an error.** The child used to move to the next free
+  port, which the launcher did not know. Stopping a component now waits for its
+  process to exit, and ends it if it does not answer.
+- **`manager.heartbeat_timeout` is now used.** A component whose worker function
+  keeps raising, or a hard-RTC child that does not answer, is `degraded` at
+  first and `failed` after this time (5 s by default). The `on-failure` and
+  `always` restart policies then apply to it.
+- **`Telemetry.save()` gives up after 30 s without a new frame** (`timeout=`;
+  `None` waits forever, as before). It saves the frames captured until then and
+  raises `TimeoutError` with the path of the session.
+- **AOTPy exports carry the recorded frame ids** in `Time.frame_numbers`, so
+  frames can be matched across streams. They were numbered from 0 before.
+- **Cameras deliver the newest frame (#212).** The GenICam, XIMEA and
+  Spinnaker adapters no longer work through a queue of old frames after a
+  stall. Frames can be skipped when a component is too slow.
+- **ROI size, binning and bit depth are fixed while a camera acquires
+  (#216).** Changing them live broke the image streams; it now raises an
+  error. Moving the ROI works, and writes only the offsets.
+- **The `hardware` extra is split into `ximea`, `spinnaker` and `pi`.** The
+  old one required a package that PyPI does not have, so it never installed.
+- **XIMEA, Spinnaker and PI adapters import without their SDK
+  (#233).** The SDK is loaded when the adapter is built, and a missing
+  one is reported with the extra to install. The API reference now covers
+  these adapters.
+- **The manager GUI stays responsive.** Start, stop, calibrations and status
+  polls run in the background, and Stop works while a calibration runs.
+- **`pyrtc-view` is not pinned to CPU 0 by default.** Use `--affinity` to
+  pin it.
+- **Removed `examples/synthetic_shwfs/run_soft_rtc.py`**, an old wrapper around
+  `synthetic_shwfs_soft_rtc_example.py`.
+- **One SHARP lab example.** `examples/sharp_lab/sharp_lab_example.py` replaces
+  four scripts (`--wfs shwfs|pywfs`, `--mode soft|hard`), and the configs use
+  paths relative to the example.
+- **The wheel no longer installs a top-level `benchmarks` package.** The modules
+  behind `pyrtc-core-bench` and `pyrtc-ao-loop-bench` moved to `pyrtc.scripts`.
+  The other benchmarks run from a checkout.
+
+### Removed
+
+- **Dead code in the optimizers and adapters (#228).** The script
+  entry points of `pyrtc/optimizer.py` and the hardware optimizers, which
+  never worked, and `OOPAOSystemContext.restart_simulation()`, which left
+  components on the old simulation.
+- Unused code: `Loop.set_peturb_amp()` and `perturb_amp` (they had no
+  effect), `Loop.null_correction`, `loop.update_correction()`, and the
+  `compute_slopes_shwfs_optim_numpy()` and `compute_slopes_pywfs_optim_numpy()`
+  kernels.
+- **Unused helpers.** From `pyrtc.utils`: `change_directory`, `add_to_path`,
+  `power_law_og`, `append_to_file`, `generate_filepath`, `next_power_of_two`,
+  `cosine_similarity`, `adjusted_cosine_similarity`, `angle_between_vectors`,
+  `robust_variance`, `dtype_to_float`, `float_to_dtype`, `NP_DATA_TYPES`,
+  `read_input_with_timeout`, `is_numeric`, `precise_delay` and the deprecated
+  `decrease_nice` (use `raise_thread_priority`). Also
+  `streams.expected_output_shms_for_config`, `Telemetry.save_session` (use
+  `save`) and the always empty `processing_statistics` of latency results.
 
 ### Fixed
 
@@ -46,6 +150,178 @@ All notable changes to `pyrtcao` will be documented in this file.
   when residual tip-tilt moves the peak (0.24 vs 0.40 in one run). The PID
   and loop-hyperparameter optimizers use `strehl` as their objective. Now
   only `integrate()` writes them, as for the OOPAO and HCIPy cameras.
+- **A NaN or infinity no longer reaches the DM or the loop state.** One bad
+  slope left every integrator at NaN for good, and `command_cap` let it
+  through to the device. The loop now skips such a frame, and the corrector
+  holds its last finite shape. Both count them (`nonfinite_frames`,
+  `nonfinite_commands`) and raise an alert in `safety_status()`. `set_flat`
+  refuses a flat that is not finite.
+- **`stop()` no longer lets one more frame through.** A loop that was waiting for
+  a signal when it was stopped still processed the next frame, so
+  `loop.stop(); loop.flatten()` could end with a new command on the corrector.
+  `stop()` now also waits for the frame in progress, for at most 1 s.
+- **Dead actuators.** `deactivate_actuators` could send NaN to the device
+  (`floating_influence_radius: 0`, or every neighbour dead), slaved an
+  actuator to neighbours deactivated in an earlier call, and raised on
+  non-square layouts. `reactivate_actuators` left the last reactivated
+  actuators slaved. A dead actuator without live neighbours is now held at
+  the flat, and the slaving weights sum to 1.
+- **Flattening the loop flattens every corrector behind a `CorrectorSplitter`.**
+  With offload active, `Loop.flatten()` and `watchdog_action: flatten` left
+  the offload target at its last shape and pushed the source to the opposite
+  one. A zero command now clears the offload.
+- **Rank-deficient interaction matrices no longer blow up the control
+  matrix.** Without `conditioning`, a mode the sensor does not see (piston
+  on a zonal basis) was inverted from its rounding error, giving gains of
+  1e6 and more. `compute_cm` now always leaves out singular values below
+  float32 rounding and warns.
+- **PID anti-windup recovers and works per mode.** One mode at
+  `control_limits` stopped integration on all modes, and an integral that
+  held its output at a limit never unwound. A mode now stops integrating
+  only while its error would push it further into the limit.
+- **`pid_integrator_pol` converges.** It treated the pseudo open-loop
+  disturbance as the residual error, so the command ramped without bound
+  unless `leaky_gain` equalled `p_gain`. It now acts on the residual, and
+  `leaky_gain` does not apply to it (as for `standard_integrator_pol`).
+  Loops that ran with `leaky_gain == p_gain` and no I or D gain send the same
+  commands as before.
+- **Flattening or restarting the loop clears the controller state.** A PID
+  integral from before the flatten kept driving the corrector, also between
+  the trials of the PID optimizer.
+- **`ar_kalman` predictor: static errors.** Before `fit_predictor()` it
+  predicted 0, so the loop did not correct; it is now persistence, as
+  documented. After the fit it left part of any static aberration
+  uncorrected (15 % in one test); it now tracks the static part separately.
+- **DOCRIME calibration with the default `delay`.** It correlated each frame
+  with a command not yet sent, so the interaction matrix was noise. `delay: 0`
+  now uses the round trip measured before the calibration, and a configured
+  `delay` that differs from it logs a warning.
+- **Closed-loop DOCRIME** no longer exceeds `absolute_limits`, saves a file
+  that `load_im` accepts (and none when no `im_file` is set), and works with
+  `standard_integrator_pol`.
+- Loops with a single mode run with every integrator.
+- `Loop.compute_cm` rejects an invalid `num_dropped_modes` or `tikhonov_reg`
+  before changing the loop.
+- The correlation centroider returns 0 for sub-apertures that start before
+  the image edge (negative offset) instead of reading wrapped-around pixels.
+- An `m2c_file` whose shape is not `(num_actuators, num_modes)` is an error at
+  start-up.
+- `suggest_conditioning_number()` and the singular-value plot leave out
+  dropped modes, as `compute_cm` does.
+- Config validation counts SHWFS sub-apertures as the runtime does when
+  `sub_ap_spacing` is fractional, so correct `streams.signal` shapes are no
+  longer rejected.
+- **`set_valid_sub_aps` on a running SHWFS.** A mask with another number of
+  valid slopes made every following frame fail. The signal streams are now
+  created again, with a warning to rebuild the loop and recalibrate.
+- A failed or interrupted `take_ref_slopes` keeps the previous reference
+  slopes instead of leaving them at zero.
+- **`gpu_device` in the `loop` and `wfc` sections.** It made every frame fail,
+  because the integrator and corrector kernels run on the CPU. It is now
+  ignored with a warning, and the loop refuses a GPU-backed `wfc` stream.
+- **Hard-RTC requests no longer get each other's replies.** After one timeout,
+  every later reply answered the previous request.
+- **Reading an array property over RPC killed the child process.** NumPy values
+  now travel as lists, also inside dicts, and keep their dtype when set.
+- **Health checks during a long RPC call** blocked the manager and could leave
+  the long call's timeout in place for good.
+- **Hard-RTC children blocked after printing about 64 KB**, because nothing read
+  their standard output. They now share the launcher's.
+- **`start()` waited forever when a hard-RTC child died during start-up.** It now
+  raises with the exit code. Start-up is also about 2 s faster per component.
+- **Hard-RTC children could be left running** and holding their device while the
+  manager reported them as stopped.
+- **The launcher could connect to an unrelated process** on a busy port and
+  report the component as running. The two sides now check a token, and a
+  component whose `start()` fails is reported as failed.
+- **A component that failed on every frame was reported as `running`.** Its
+  status now names the failing function and the exception, and the log gets the
+  traceback once instead of 20 times per second.
+- **Restarting a failed soft-RTC component constructs it again**, together with
+  the components that use it as their `resource`. The old object could not be
+  restarted once closed.
+- **Systems mixing soft-RTC and hard-RTC components start from fresh streams.**
+  `RTCManager.build()` constructed the loop before the hard-RTC corrector had
+  created the `wfc` stream, so `start()` failed unless streams from an earlier
+  run were left over.
+- **Numpy values in telemetry `config`, `metadata` or `sampling` no longer lose
+  the capture.** They are converted, and a value that cannot be stored is
+  reported before the capture starts instead of after it.
+- **`~` works in config file paths.** `im_file: ~/calib/im.npy` was read as a
+  folder named `~` next to the config file.
+- **The AOTPy export recognises `wfs_raw` without semantic tags.** Such a stream
+  was left out of the exported system.
+- **Devices are released when an adapter fails to start (#208).** The XIMEA,
+  Spinnaker, GenICam, Micro-Manager, ALPAO and BMC adapters close their
+  device when the constructor fails, and `close()` runs every teardown step
+  even when one is refused. A rejected setting used to leave the camera
+  locked until the process exited.
+- **PI modulator (#207).** `offset_y` was read from `offset_x`; positions
+  and half-amplitudes were truncated to integers; the USB connection was
+  never closed; and the wave tables were defined without waiting for
+  auto-zero. A new optional `serial` key picks the controller. If your
+  `offset_y` differs from `offset_x`, the circle moves: check it against
+  the stage's range.
+- **Spinnaker science camera (#209).** 8-bit frames no longer crash, a
+  missing frame raises `TimeoutError`, and each image is released after it
+  is copied. `binning`, and bit depths other than 8 and 16, were logged as
+  applied but ignored; they now reach the camera. Check configs that set
+  them.
+- **`rotation_angle` rotates about the image centre (#211).** The WFS
+  rotation was centred half a pixel off, lost the last row and column, and
+  truncated counts. **If you set `rotation_angle`, redo your calibrations**
+  (interaction matrix, reference slopes, masks, pupil positions): the
+  rotated image moves by up to about 1.4 pixels. Darks and systems without
+  rotation are not affected.
+- **Adapter and calibration defects (#214).** `downsample_factor` works
+  for frames it does not divide evenly. An ALPAO `num_actuators` that differs
+  from the mirror is reported at start-up. XIMEA accepts unquoted serial
+  numbers and applies every `binning`, not only 2. Science camera darks are
+  rounded instead of truncated, and `take_model_psf()` refuses an empty image.
+- **Simulator bridges (#213).** Closing a standalone SPECULA or OOPAO
+  bridge now closes the components it built, as HCIPy's did. SPECULA writes
+  `wfc_2d` once per command; circular DMs used to publish a scrambled map
+  first.
+- The OOPAO and SPECULA wavefront sensors saturate pixels brighter than 65535
+  counts instead of wrapping them to dark ones.
+- **Synthetic frame rate (#215).** The synthetic WFS and science
+  camera run at `frame_rate_hz`. They used to add the rendering time to every
+  frame, for example 302 Hz instead of 500 Hz.
+- **Optimizers restore the system when they do not finish (#210).**
+  After an error or Ctrl-C, the PID, loop-hyperparameter and NCPA
+  optimizers put back the gains, reference slopes or corrector command from
+  before the first trial. Trials also discard the first Strehl value, which
+  may predate the trial, and stop with an error if no value arrives within
+  the new `read_timeout` (default 60 s) instead of waiting for ever.
+- **The synthetic examples converge with `--no-calibration`.** Their analytic
+  interaction matrix had the wrong sign, so the loop ran away.
+- **The PyWFS notebook runs again.** It used pyrtc 1.x names. The test suite
+  now runs all of its cells.
+- **Manager GUI: Apply no longer corrupts the config.** It rewrote every
+  field as text, so `conditioning: 30.0` became `'30.0'` and the system no
+  longer validated. Only edited fields are applied now, all field types are
+  parsed, and nothing is written when one value is invalid.
+- **DOCRIME calibration no longer waits for ever** when signal frames stop. It
+  raises `TimeoutError` after `im_timeout`, like the other methods.
+- **Manager GUI: loading and saving keep the user's config.** The Load dialog
+  uses the file's mode, the selected mode is saved, a file with comments is
+  backed up to `<name>.bak` before it is overwritten, and Save As keeps
+  relative paths pointing at the same files.
+- **`pyrtc-view` starts when a stream is missing.** It shows a placeholder
+  and connects the stream when it appears, instead of exiting with a
+  traceback.
+- **Viewer colour limits stay valid.** A log scale with negative limits
+  raised an error on every draw, and one NaN pixel blanked the panel. Limits
+  now ignore NaN and Inf, and the panel title counts them.
+- **Clearer command-line errors.** `pyrtc-validate-config` reports malformed
+  YAML instead of a traceback, and a missing vendor SDK is named instead of
+  "unable to resolve class_name". `pyrtc-view` accepts limits such as `-1e-6`.
+- **Documentation examples run again.** Snippets for the loop, slopes,
+  corrector, science camera, telemetry export and `pyrtc-shm-monitor` used old
+  names or missed arguments, and the synthetic example page showed an outdated
+  config.
+- **Running the tests no longer clears the default streams** of a system
+  running on the same host.
 
 ## 2.1.0 - 2026-10-20
 
