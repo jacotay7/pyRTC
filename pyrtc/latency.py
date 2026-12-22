@@ -152,12 +152,11 @@ class LatencySegment:
     count_delta_min: float
     count_delta_max: float
     statistics: LatencyStatistics
-    processing_statistics: LatencyStatistics | None = None
     alignment: str = "count"
     matched_samples: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        payload = {
+        return {
             "source_shm": self.source_shm,
             "target_shm": self.target_shm,
             "alignment": self.alignment,
@@ -168,9 +167,6 @@ class LatencySegment:
             "count_delta_max": self.count_delta_max,
             "statistics": self.statistics.to_dict(),
         }
-        if self.processing_statistics is not None:
-            payload["processing_statistics"] = self.processing_statistics.to_dict()
-        return payload
 
 
 @dataclass(frozen=True)
@@ -788,9 +784,6 @@ def format_latency_report(report: LatencyReport | Mapping[str, Any]) -> str:
         lines.append(
             f"  Residual count delta range: {total['count_delta_min']:.0f} to {total['count_delta_max']:.0f}"
         )
-    processing_stats = total.get("processing_statistics")
-    if processing_stats is not None:
-        lines.append(f"  Processing latency: {_format_seconds(processing_stats['mean_seconds'])}")
 
     segments = payload.get("segments", [])
     if segments:
@@ -806,10 +799,5 @@ def format_latency_report(report: LatencyReport | Mapping[str, Any]) -> str:
                 + f"p99={_format_seconds(stats['p99_seconds'])}"
                 + ("" if segment.get("alignment") == "frame_id" else " (count-aligned)")
             )
-            processing_stats = segment.get("processing_statistics")
-            if processing_stats is not None:
-                lines.append(
-                    "    " + f"processing={_format_seconds(processing_stats['mean_seconds'])}"
-                )
 
     return "\n".join(lines)
