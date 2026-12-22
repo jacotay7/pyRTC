@@ -22,6 +22,11 @@ class PIModulator(Modulator):
     wave-generator commands. It encapsulates USB device discovery, servo setup,
     optional auto-zeroing, circle generation, and the start/stop lifecycle used
     when the modulator is run as a standalone component.
+
+    ``amplitude`` is the peak-to-peak size of the circle on the first axis
+    (``relative_amplitude`` scales the second), and ``offset_x``/``offset_y``
+    are its centre, all in the stage's units. ``serial`` picks a controller
+    when several are connected; by default the first one found is used.
     """
 
     def __init__(self, conf) -> None:
@@ -33,7 +38,7 @@ class PIModulator(Modulator):
             self.frequency = conf["frequency"]
             self.amplitude_y = conf["amplitude"] * self.relative_amp
             self.offset_x = conf["offset_x"]
-            self.offset_y = conf["offset_x"]
+            self.offset_y = conf["offset_y"]
             self.phase_offset = conf["phase_offset"]
             self.sampling = 1 / conf["digital_freq"]
 
@@ -47,8 +52,9 @@ class PIModulator(Modulator):
                 devices = self.mod.EnumerateUSB()
                 if not devices:
                     raise RuntimeError("No PI modulator USB devices detected")
-                self.mod.ConnectUSB(devices[0])
-                self.logger.info("Connected to PI modulator device %s", devices[0])
+                device = self._select_device(devices, conf.get("serial"))
+                self.mod.ConnectUSB(device)
+                self.logger.info("Connected to PI modulator device %s", device)
             finally:
                 os.chdir(original_directory)
 
@@ -62,6 +68,7 @@ class PIModulator(Modulator):
             if conf["auto_zero"]:
                 self.logger.info("Auto-zeroing PI modulator")
                 self.mod.ATZ()
+                pitools.waitonautozero(self.mod)
 
             try:
                 self.define_circle()
@@ -73,14 +80,34 @@ class PIModulator(Modulator):
                 self.define_circle()
         except Exception:
             self.logger.exception("Failed to initialize PI modulator")
+            self.close()
             raise
 
         return
 
+    @staticmethod
+    def _select_device(devices, serial=None):
+        """Return the listed USB device whose identification holds ``serial``."""
+        if serial is None:
+            return devices[0]
+        for device in devices:
+            if str(serial) in device:
+                return device
+        raise RuntimeError(f"No PI modulator with serial {serial!r}; found {list(devices)}")
+
     def close(self, *args, **kwargs):
-        if not getattr(self, "_closed", False):
-            self.logger.info("Closing PI modulator")
-        super().close(*args, **kwargs)
+        if getattr(self, "_closed", False):
+            return
+        self.logger.info("Closing PI modulator")
+        try:
+            super().close(*args, **kwargs)
+        finally:
+            mod = getattr(self, "mod", None)
+            if mod is not None:
+                try:
+                    mod.CloseConnection()
+                except Exception:
+                    self.logger.exception("Failed while disconnecting the PI modulator")
 
     def define_circle(self):
         try:
@@ -100,7 +127,7 @@ class PIModulator(Modulator):
                 append="X",
                 center=num_points // 2,
                 amplitude=self.amplitude_x,
-                offset=self.offset_x - self.amplitude_x // 2,
+                offset=self.offset_x - self.amplitude_x / 2,
                 seglength=num_points,
             )
             self.mod.WAV_SIN_P(
@@ -110,7 +137,7 @@ class PIModulator(Modulator):
                 append="X",
                 center=num_points // 2,
                 amplitude=self.amplitude_y,
-                offset=self.offset_y - self.amplitude_y // 2,
+                offset=self.offset_y - self.amplitude_y / 2,
                 seglength=num_points,
             )
             pitools.waitonready(self.mod)
@@ -125,7 +152,7 @@ class PIModulator(Modulator):
     def start(self):
         try:
             super().start()
-            startpos = (self.offset_x, self.offset_y + self.amplitude_y // 2)
+            startpos = (self.offset_x, self.offset_y + self.amplitude_y / 2)
             self.logger.info("Moving modulator to start position %s", startpos)
             self.set_position(startpos)
             self.mod.WGO(self.wavegens, mode=[1] * len(self.wavegens))
@@ -154,7 +181,7 @@ class PIModulator(Modulator):
                 self.logger.warning("Ignoring set_position because servos are disabled")
                 return -1
             for i, ax in enumerate(self.mod.axes[:2]):
-                self.mod.MOV(ax, int(position[i]))
+                self.mod.MOV(ax, float(position[i]))
             pitools.waitontarget(self.mod, self.mod.axes[:2])
             self.logger.info("PI modulator reached position %s", position)
             return 1

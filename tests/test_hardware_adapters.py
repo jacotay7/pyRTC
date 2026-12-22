@@ -404,6 +404,89 @@ def test_alpao_module_imports_without_sdk_and_honours_layout_and_sdk_path(monkey
             sys.modules.pop(name, None)
 
 
+def _install_fake_pipython(monkeypatch):
+    calls = []
+
+    class _GCSDevice:
+        axes = ["1", "2"]
+
+        def EnumerateUSB(self):
+            return ["PI E-727 SN 0111", "PI E-727 SN 0222"]
+
+        def HasWSL(self):
+            return True
+
+        def __getattr__(self, name):  # record every other GCS command
+            return lambda *args, **kwargs: calls.append((name, args, kwargs))
+
+    pitools = types.SimpleNamespace(
+        waitonready=lambda *a: None,
+        waitontarget=lambda *a: None,
+        waitonautozero=lambda *a: calls.append(("waitonautozero", (), {})),
+    )
+    monkeypatch.setitem(
+        sys.modules, "pipython", types.SimpleNamespace(GCSDevice=_GCSDevice, pitools=pitools)
+    )
+    monkeypatch.setitem(sys.modules, "pipython.pitools", pitools)
+    sys.modules.pop("pyrtc.hardware.pi_modulator", None)
+    return importlib.import_module("pyrtc.hardware.pi_modulator"), calls
+
+
+def _pi_conf(tmp_path, **extra):
+    return {
+        "name": "modulator",
+        "lib_folder": str(tmp_path),
+        "digital_freq": 20000,
+        "frequency": 200,
+        "amplitude": 0.9,
+        "relative_amplitude": 2.0,
+        "offset_x": 10,
+        "offset_y": 20,
+        "phase_offset": 0,
+        "servos_on": True,
+        "auto_zero": True,
+        **extra,
+    }
+
+
+def test_pi_modulator_circle_position_and_disconnect(monkeypatch, tmp_path):
+    module, calls = _install_fake_pipython(monkeypatch)
+    modulator = module.PIModulator(_pi_conf(tmp_path, serial="0222"))
+    names = [name for name, _args, _kwargs in calls]
+    assert ("ConnectUSB", ("PI E-727 SN 0222",), {}) in calls
+    # The stage is still moving after ATZ returns; the circle waits for it.
+    assert names.index("ATZ") < names.index("waitonautozero") < names.index("WAV_SIN_P")
+
+    # Each wave runs from offset to offset + amplitude, centred on offset_x / offset_y.
+    waves = [kwargs for name, _args, kwargs in calls if name == "WAV_SIN_P"]
+    centres = [wave["offset"] + wave["amplitude"] / 2 for wave in waves]
+    assert centres == pytest.approx([10, 20])
+    assert [wave["amplitude"] for wave in waves] == pytest.approx([0.9, 1.8])
+
+    calls.clear()
+    modulator.set_position((1.9, 2.9))
+    assert [args for name, args, _kwargs in calls if name == "MOV"] == [("1", 1.9), ("2", 2.9)]
+
+    modulator.start()
+    modulator.close()
+    modulator.close()
+    assert calls[-2:] == [("WGO", ((1, 2),), {"mode": [0, 0]}), ("CloseConnection", (), {})]
+
+
+def test_pi_modulator_disconnects_when_the_constructor_fails(monkeypatch, tmp_path):
+    module, calls = _install_fake_pipython(monkeypatch)
+    # Holding the exception keeps the component alive, so __del__ cannot help.
+    with pytest.raises(KeyError, match="servos_on") as error:
+        conf = _pi_conf(tmp_path)
+        del conf["servos_on"]
+        module.PIModulator(conf)
+    assert calls[-1][0] == "CloseConnection"
+    del error
+
+    with pytest.raises(RuntimeError, match="serial '0333'"):
+        module.PIModulator(_pi_conf(tmp_path, serial="0333"))
+
+
 @pytest.mark.parametrize(
     ("symbol_name", "module_name", "missing_dependency"),
     [
