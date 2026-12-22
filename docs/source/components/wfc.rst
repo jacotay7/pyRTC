@@ -229,7 +229,8 @@ direction, or whose limits differ, set ``command_min`` and ``command_max``:
 one value for all actuators, one value per actuator, or a ``.npy`` file.
 Either may be left out to leave that side open. They apply to the full
 command (flat included) and combine with ``command_cap``; the tighter limit
-wins.
+wins. The ALPAO adapter defaults ``command_cap`` to 1, the mirror's full
+stroke.
 
 .. code-block:: yaml
 
@@ -251,6 +252,16 @@ fraction, and how many commands saturated any actuator. When at least
 ``saturation_warn_fraction`` of the actuators (default 0.05) are at a limit,
 it logs a warning (at most every 10 s) and reports an alert. The manager
 status (``safety``) and the manager GUI's graph node show it.
+
+Non-Finite Commands
+-------------------
+
+A command holding a NaN or infinity never reaches the device: the corrector
+applies the last finite shape again (the flat if there is none), logs a
+warning, and raises an alert in ``wfc.safety_status()``, which counts them as
+``nonfinite_commands``. ``set_flat`` refuses a flat that is not finite. If the
+``wfc`` stream itself holds a NaN, the loop cannot recover from it by itself,
+because it integrates from that stream; flatten it.
 
 Multiple Correctors (Woofer/Tweeter, Tip-Tilt Offload)
 ------------------------------------------------------

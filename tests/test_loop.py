@@ -782,3 +782,47 @@ def test_pol_and_predictive_integrators_clip_to_absolute_limits():
     sent = _iterate(loop, "predictive_integrator", [1.0, -1.0, 0.1], frames=5)
     assert np.all(np.abs(sent) <= 0.25 + 1e-7)
     assert np.allclose(sent[:2], [-0.25, 0.25])
+
+
+@pytest.mark.parametrize(
+    "worker",
+    [
+        "standard_integrator",
+        "leaky_integrator",
+        "standard_integrator_pol",
+        "pid_integrator",
+        "pid_integrator_pol",
+        "predictive_integrator",
+    ],
+)
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_nonfinite_signal_frame_is_skipped(worker, bad):
+    """One bad slope must not poison the integrator state for good."""
+    signal, wfc = private_stream("signal", (3,), "f4"), private_stream("wfc", (3,), "f4")
+    signal.write(np.zeros(3, dtype=np.float32))
+    wfc.write(np.zeros(3, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "gain": 0.5,
+            "functions": [],
+        }
+    )
+    try:
+        loop.im = np.eye(3, dtype=np.float32)
+        loop.compute_cm()
+        before = _iterate(loop, worker, [0.1, 0.1, 0.1])
+        assert np.any(before != 0)
+
+        held = _iterate(loop, worker, [0.1, bad, 0.1])
+        assert np.array_equal(held, before)
+        status = loop.safety_status()
+        assert status["nonfinite_frames"] == 1 and "non-finite" in status["alerts"][0]
+
+        after = _iterate(loop, worker, [0.1, 0.1, 0.1])
+        assert np.all(np.isfinite(after)) and not np.array_equal(after, before)
+        status = loop.safety_status()
+        assert status["nonfinite_frames"] == 1 and status["alerts"] == []
+    finally:
+        loop.close()

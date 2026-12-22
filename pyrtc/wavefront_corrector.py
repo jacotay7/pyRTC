@@ -141,6 +141,10 @@ class WavefrontCorrector(Component):
     _limit_cache = None
     _saturated_frames = 0
     _last_saturation_warning = 0.0
+    _last_finite_shape = None
+    _nonfinite_commands = 0
+    _command_nonfinite = False
+    _last_nonfinite_warning = float("-inf")
 
     def __init__(self, conf) -> None:
         try:
@@ -275,7 +279,10 @@ class WavefrontCorrector(Component):
             Flat shape to set.
         """
         try:
-            self.flat = flat.astype(self.flat.dtype)
+            flat = flat.astype(self.flat.dtype)
+            if not np.isfinite(flat).all():
+                raise ValueError("flat must not contain NaN or infinity")
+            self.flat = flat
             self.logger.info("Updated flat shape")
         except Exception:
             self.logger.exception("Failed to update flat shape")
@@ -620,23 +627,30 @@ class WavefrontCorrector(Component):
         """
         Send the current correction to the hardware. Nominally, this function is overwritten by the
         child hardware class and registered to the real-time loop from the config.
+
+        A command that is not finite never reaches ``current_shape``: the last
+        finite one (or the flat) is applied again and :meth:`safety_status`
+        raises an alert.
         """
         # Read a new modal correction in M2C basis
         self.current_correction = self.read_stream("wfc", out=self._wfc_buffer)
+        # Compute the new shape in zonal basis
+        shape = ModaltoZonalWithFlat(self.current_correction, self.f_M2C, self.flat)
+        # Clipping to the command limits would let a NaN through.
+        if np.isfinite(shape).all():
+            self._command_nonfinite = False
+            self._last_finite_shape = shape
+        else:
+            shape = self._hold_nonfinite_command()
         # If we added a frame delay
         if self.frame_delay > 0:
             # Roll back shape buffer by 1
             self.shape_buffer[:-1] = self.shape_buffer[1:]
-            # Compute a new shape in zonal basis
-            self.shape_buffer[-1] = ModaltoZonalWithFlat(
-                self.current_correction, self.f_M2C, self.flat
-            )
+            self.shape_buffer[-1] = shape
             # Set the current shape
             self.current_shape = self.shape_buffer[0]
         else:
-            self.current_shape = ModaltoZonalWithFlat(
-                self.current_correction, self.f_M2C, self.flat
-            )
+            self.current_shape = shape
 
         lower, upper = self.command_limits()
         if lower is not None or upper is not None:
@@ -655,6 +669,21 @@ class WavefrontCorrector(Component):
             self.write_stream("wfc_2d", self.correction_vector_2d_template)
         # Overwrite with hardware instructions after this to send to hardware
         return
+
+    def _hold_nonfinite_command(self):
+        """Count a non-finite command and return the shape to apply instead."""
+
+        self._command_nonfinite = True
+        self._nonfinite_commands += 1
+        now = time.monotonic()
+        if now - self._last_nonfinite_warning > 10.0:
+            self._last_nonfinite_warning = now
+            getattr(self, "logger", logger).warning(
+                "Rejected a non-finite command (%s so far); holding the last finite shape. "
+                "Flatten to recover if the loop state is non-finite",
+                self._nonfinite_commands,
+            )
+        return self.flat if self._last_finite_shape is None else self._last_finite_shape
 
     def _record_saturation(self, saturated: int) -> None:
         self.saturated_actuators = saturated
@@ -679,11 +708,12 @@ class WavefrontCorrector(Component):
         return "a command limit"
 
     def safety_status(self) -> dict:
-        """Return actuator-saturation state for manager status and the GUI.
+        """Return saturation and command state for manager status and the GUI.
 
         ``saturated_actuators`` counts actuators at a command limit
-        (``command_cap``, ``command_min``, ``command_max``) in the last command; ``saturated_frames`` counts commands with any. ``alerts``
-        lists human-readable problems (empty when healthy).
+        (``command_cap``, ``command_min``, ``command_max``) in the last command; ``saturated_frames`` counts commands with any.
+        ``nonfinite_commands`` counts commands rejected because they held a
+        NaN or infinity. ``alerts`` lists human-readable problems (empty when healthy).
         """
 
         fraction = self.saturated_actuators / max(1, self.num_actuators)
@@ -694,12 +724,17 @@ class WavefrontCorrector(Component):
                 f"{self.saturated_actuators}/{self.num_actuators} actuators at "
                 f"{self._limit_label()}"
             )
+        if self._command_nonfinite:
+            alerts.append(
+                f"command is not finite; last shape held ({self._nonfinite_commands} rejected)"
+            )
         return {
             "command_cap": self.command_cap,
             "saturated_actuators": self.saturated_actuators,
             "saturated_fraction": fraction,
             "saturated_frames": self._saturated_frames,
             "saturation_warn_fraction": self.saturation_warn_fraction,
+            "nonfinite_commands": self._nonfinite_commands,
             "alerts": alerts,
         }
 

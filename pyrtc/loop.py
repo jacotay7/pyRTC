@@ -438,6 +438,9 @@ class Loop(Component):
     _stale_events = 0
     _last_watchdog_action = None
     _producer_alive = None
+    _nonfinite_frames = 0
+    _signal_nonfinite = False
+    _last_nonfinite_warning = float("-inf")
     # Frames that must agree before check_round_trip treats the signal as settled.
     _ROUND_TRIP_WINDOW = 5
 
@@ -1558,7 +1561,12 @@ class Loop(Component):
         component_logger.info("Warmed up loop kernels in %.3f s", time.perf_counter() - start)
 
     def _read_signal(self, out=None):
-        """Read the next ``signal`` frame, or return ``None`` if the input is stale.
+        """Read the next ``signal`` frame, or return ``None`` if there is no usable one.
+
+        A frame holding a NaN or infinity is dropped and counted (see
+        :meth:`safety_status`). The integrators take their state from the last
+        correction, so using it once would leave every later correction
+        non-finite.
 
         With the watchdog enabled, waiting longer than ``watchdog_timeout``
         for a new frame marks the input stale and applies
@@ -1567,15 +1575,34 @@ class Loop(Component):
         """
 
         if self.watchdog_timeout is None:
-            return self.read_stream("signal", out=out)
-        try:
-            frame = self.read_stream("signal", out=out, timeout=self.watchdog_timeout)
-        except TimeoutError:
-            self._on_input_stale()
+            frame = self.read_stream("signal", out=out)
+        else:
+            try:
+                frame = self.read_stream("signal", out=out, timeout=self.watchdog_timeout)
+            except TimeoutError:
+                self._on_input_stale()
+                return None
+            if self._stale_since is not None:
+                self._on_input_recovered()
+        if isinstance(frame, np.ndarray) and not np.isfinite(frame).all():
+            self._on_nonfinite_signal(frame)
             return None
-        if self._stale_since is not None:
-            self._on_input_recovered()
+        self._signal_nonfinite = False
         return frame
+
+    def _on_nonfinite_signal(self, frame):
+        self._signal_nonfinite = True
+        self._nonfinite_frames += 1
+        now = time.monotonic()
+        if now - self._last_nonfinite_warning > 10.0:
+            self._last_nonfinite_warning = now
+            getattr(self, "logger", logger).warning(
+                "Skipped a signal frame with %s non-finite value(s) of %s (%s frames skipped so "
+                "far); holding the last correction",
+                int(np.count_nonzero(~np.isfinite(frame))),
+                frame.size,
+                self._nonfinite_frames,
+            )
 
     def _on_input_stale(self):
         if self._stale_since is not None:
@@ -1614,9 +1641,10 @@ class Loop(Component):
         )
 
     def safety_status(self) -> dict:
-        """Return the watchdog state for manager status and the GUI.
+        """Return the watchdog and input state for manager status and the GUI.
 
-        ``alerts`` lists human-readable problems (empty when healthy).
+        ``nonfinite_frames`` counts the ``signal`` frames skipped because they
+        held a NaN or infinity. ``alerts`` lists human-readable problems (empty when healthy).
         """
 
         stale = self._stale_since is not None
@@ -1629,6 +1657,11 @@ class Loop(Component):
                 f"signal stale for {time.time() - self._stale_since:.1f} s ({detail}); "
                 f"action={self.watchdog_action}"
             )
+        if self._signal_nonfinite:
+            alerts.append(
+                f"signal has non-finite values; correction held "
+                f"({self._nonfinite_frames} frames skipped)"
+            )
         return {
             "watchdog_timeout": self.watchdog_timeout,
             "watchdog_action": self.watchdog_action,
@@ -1637,6 +1670,7 @@ class Loop(Component):
             "stale_events": self._stale_events,
             "producer_alive": self._producer_alive,
             "last_action": self._last_watchdog_action,
+            "nonfinite_frames": self._nonfinite_frames,
             "alerts": alerts,
         }
 
