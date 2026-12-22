@@ -45,13 +45,14 @@ def work(obj, function_name, affinity):
     it until a call succeeds.
     """
     set_affinity_and_priority(function_name, affinity, getattr(obj, "realtime_priority", 0))
-    work_function = getattr(obj, function_name, None)
+    work_function = obj._worker_call(function_name)
     failing = False
     last_logged = 0.0
     while obj.alive:
         if obj.running:
             try:
-                work_function()
+                if not work_function():
+                    continue
                 if failing:
                     failing = False
                     obj._failing_workers.pop(function_name, None)

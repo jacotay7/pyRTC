@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import yaml
 
-from testsupport import private_synthetic_config, publishing_chain
+from testsupport import private_stream, private_synthetic_config, publishing_chain
 from pyrtc.calibration import save_calibration
 from pyrtc.component import Component
 from pyrtc.manager import HardComponentRuntime, RTCManager, SoftComponentRuntime
@@ -334,6 +334,33 @@ def test_failing_worker_shows_in_the_component_state():
         assert "camera lost" in runtime.last_error
     finally:
         runtime.close()
+
+
+def test_stop_does_not_clear_a_worker_failure():
+    class _Reader(Component):
+        fail = True
+
+        def step(self):
+            if self.fail:
+                raise RuntimeError("camera unplugged")
+            self.read_stream("signal")
+
+    stream = private_stream("signal", (2,), np.float32)
+    stream.write(np.zeros(2, dtype=np.float32))
+    component = _Reader({"functions": ["step"]})
+    component.register_input_stream("signal", stream)
+    component.read_stream("signal")
+    try:
+        component.start()
+        _wait_for(lambda: component._failing_workers)
+        # The next call blocks on a stream nobody writes, until stop() ends it.
+        component.fail = False
+        time.sleep(0.2)
+        component.stop()
+        time.sleep(0.05)
+        assert "step" in component._failing_workers
+    finally:
+        component.close()
 
 
 def test_failing_worker_does_not_flood_the_log(caplog, monkeypatch):
