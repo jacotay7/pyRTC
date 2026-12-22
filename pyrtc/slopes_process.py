@@ -1376,6 +1376,73 @@ class SlopesProcess(Component):
             raise
         return
 
+    def take_valid_sub_aps(self, flux_fraction=0.5, count=None, timeout=30.0):
+        """
+        Measure the valid SHWFS sub-apertures from the flux they receive.
+
+        Averages the next WFS frames, sums the pixels above the centroiding
+        threshold in each sub-aperture, and keeps the sub-apertures with at
+        least ``flux_fraction`` of the flux of the brightest one. The mask is
+        set with :meth:`set_valid_sub_aps`, so the loop must be built and
+        calibrated afterwards. Store it with :meth:`save_valid_sub_aps`.
+
+        The frames must be dark-subtracted: a background adds the same flux to
+        every sub-aperture.
+
+        Parameters
+        ----------
+        flux_fraction : float, optional
+            Smallest flux to keep, as a fraction (0 to 1) of the brightest
+            sub-aperture. Default is 0.5.
+        count : int, optional
+            Number of frames to average. Defaults to ``ref_slope_count``.
+        timeout : float, optional
+            Longest wait for each frame, in seconds, before ``TimeoutError``.
+            ``None`` waits forever. Default is 30.
+
+        Returns
+        -------
+        numpy.ndarray
+            The new mask, with the shape of ``signal_2d``.
+        """
+        if self.wfs_type != "shwfs":
+            raise ValueError("take_valid_sub_aps needs an SHWFS; PYWFS masks come from the pupils")
+        if not 0 < flux_fraction <= 1:
+            raise ValueError(f"flux_fraction must be in (0, 1], got {flux_fraction}")
+        count = int(self.ref_slope_count if count is None else count)
+        if count < 1:
+            raise ValueError("count must be at least 1")
+        image = self._average_publications("wfs", count, timeout)
+        image = np.where(image > self._shwfs_threshold(), image, 0.0)
+
+        # Same positions as in the centroiding kernels; sub-apertures that do
+        # not fit on the image read 0 there and are not valid.
+        n_reg, int_n = int(self.num_regions), int(self.region_size)
+        starts = [int(round(np.float32(self.sub_ap_spacing) * i)) for i in range(n_reg)]
+        flux = np.zeros((n_reg, n_reg))
+        for i, row in enumerate(starts):
+            for j, col in enumerate(starts):
+                y, x = row + int(self.offset_y), col + int(self.offset_x)
+                if (
+                    y >= 0
+                    and x >= 0
+                    and y + int_n <= image.shape[0]
+                    and x + int_n <= image.shape[1]
+                ):
+                    flux[i, j] = image[y : y + int_n, x : x + int_n].sum()
+        if not flux.max() > 0:
+            raise ValueError("No sub-aperture has flux above the threshold")
+        valid = flux >= flux_fraction * flux.max()
+        mask = np.concatenate([valid, valid])  # x slopes, then y slopes
+        self.set_valid_sub_aps(mask)
+        getattr(self, "logger", logger).info(
+            "Measured %s of %s valid sub-apertures (flux_fraction=%s)",
+            int(valid.sum()),
+            valid.size,
+            flux_fraction,
+        )
+        return mask
+
     def save_valid_sub_aps(self, filename=""):
         """
         Save the valid sub-aperture mask to a file.

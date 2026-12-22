@@ -73,7 +73,7 @@ CALIBRATION_KINDS = {
     "valid_sub_aps": (
         "valid sub-aperture mask",
         "slopes",
-        "rebuild the mask and call set_valid_sub_aps(), then save_valid_sub_aps()",
+        "take_valid_sub_aps() (or set_valid_sub_aps() with your own mask), then save_valid_sub_aps()",
     ),
     "ref_slopes": ("reference slopes", "slopes", "take_ref_slopes(), then save_ref_slopes()"),
     "interaction_matrix": ("interaction matrix", "loop", "compute_im(), then save_im()"),
