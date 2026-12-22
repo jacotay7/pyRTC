@@ -846,11 +846,6 @@ class Telemetry(Component):
             )
             raise
 
-    def save_session(self, streams, num_frames, **kwargs) -> str:
-        """Compatibility wrapper around :meth:`save`."""
-
-        return self.save(streams, num_frames, **kwargs)
-
     def save_configured_streams(self, num_frames, **kwargs) -> str:
         """Save the streams configured on this telemetry component.
 

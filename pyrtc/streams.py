@@ -315,12 +315,6 @@ def expected_output_shm_specs_for_config(system_conf: dict) -> dict[str, dict[st
     return specs
 
 
-def expected_output_shms_for_config(system_conf: dict) -> list[str]:
-    """Return the known output stream names implied by a validated config."""
-
-    return list(expected_output_shm_specs_for_config(system_conf))
-
-
 def reconcile_expected_output_shms(
     system_conf: dict, *, force_rebuild: bool = False
 ) -> tuple[list[str], list[str]]:

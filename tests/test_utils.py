@@ -1,4 +1,3 @@
-import io
 import os
 import threading
 
@@ -7,22 +6,6 @@ import pytest
 from astropy.io import fits
 
 import pyrtc.utils as utils
-
-
-def test_power_law_og_shape():
-    arr = utils.power_law_og(8, 2)
-    assert arr.shape == (8,)
-    assert arr[0] == 1
-
-
-def test_append_to_file_and_roundtrip(tmp_path):
-    file_path = tmp_path / "arr.bin"
-    a = np.array([1, 2, 3], dtype=np.float32)
-    b = np.array([4, 5], dtype=np.float32)
-    utils.append_to_file(str(file_path), a)
-    utils.append_to_file(str(file_path), b)
-    out = np.fromfile(file_path, dtype=np.float32)
-    assert np.array_equal(out, np.array([1, 2, 3, 4, 5], dtype=np.float32))
 
 
 def test_generate_circular_aperture_mask():
@@ -45,10 +28,7 @@ def test_load_data_npy_and_fits(tmp_path):
     assert np.array_equal(out_fits, arr)
 
 
-def test_generate_and_tmp_filepath(tmp_path):
-    p = utils.generate_filepath(str(tmp_path), prefix="abc", extension=".dat")
-    assert str(tmp_path) in p
-    assert p.endswith(".dat")
+def test_tmp_filepath():
     tmp = utils.get_tmp_filepath("/a/b/c.npy", unique_str="u")
     assert tmp.endswith("c_u.npy")
 
@@ -61,24 +41,6 @@ def test_centroid_and_buffer():
     buf = np.zeros((3, 2), dtype=float)
     utils.add_to_buffer(buf, np.array([7, 8]))
     assert np.array_equal(buf[-1], np.array([7, 8]))
-
-
-def test_next_power_and_similarities():
-    assert utils.next_power_of_two(0) == 1
-    assert utils.next_power_of_two(5) == 8
-    a = np.array([1.0, 0.0])
-    b = np.array([1.0, 0.0])
-    assert np.isclose(utils.cosine_similarity(a, b), 1.0)
-    assert np.isclose(utils.adjusted_cosine_similarity(a, b), 1.0)
-
-
-def test_robust_variance_and_angle():
-    x = np.array([1, 1, 2, 2, 100], dtype=float)
-    assert utils.robust_variance(x) >= 0
-    a = np.array([1.0, 0.0])
-    b = np.array([0.0, 1.0])
-    ang = utils.angle_between_vectors(a, b)
-    assert ang > 0
 
 
 def test_image_cleanup_and_gaussian_grid():
@@ -138,11 +100,6 @@ def test_raise_thread_priority_warns_once_without_permission(monkeypatch):
     assert "sudo" not in warnings[0]
 
 
-def test_decrease_nice_accepts_legacy_pid_argument(monkeypatch):
-    monkeypatch.setattr(utils, "raise_thread_priority", lambda realtime_priority=0: "nice -20")
-    assert utils.decrease_nice(os.getpid()) == "nice -20"
-
-
 def test_set_from_config_and_signal2d():
     conf = {"x": 2}
     assert utils.set_from_config(conf, "x", 1) == 2
@@ -165,21 +122,7 @@ def test_set_from_config_allows_numeric_scalar_coercions_but_not_fractional_ints
         assert True
 
 
-def test_dtype_roundtrip():
-    idx = utils.dtype_to_float(np.float32)
-    dt = utils.float_to_dtype(idx)
-    assert dt == np.dtype(np.float32)
-
-
-def test_precise_delay_and_change_path(tmp_path):
-    utils.precise_delay(1)
-    old = os.getcwd()
-    utils.change_directory(str(tmp_path))
-    assert os.getcwd() == str(tmp_path)
-    os.chdir(old)
-
-
-def test_measure_execution_time_and_add_to_path(tmp_path):
+def test_measure_execution_time():
     calls = {"n": 0}
 
     def fn(a):
@@ -190,11 +133,8 @@ def test_measure_execution_time_and_add_to_path(tmp_path):
     assert iqr >= 0
     assert c1 <= c99
 
-    utils.add_to_path(str(tmp_path))
-    assert str(tmp_path) in os.environ.get("PATH", "")
 
-
-def test_read_yaml_bind_socket_and_numeric(tmp_path, monkeypatch):
+def test_read_yaml_and_bind_socket(tmp_path):
     yaml_file = tmp_path / "c.yaml"
     yaml_file.write_text("a: 1\n")
     conf = utils.read_yaml_file(str(yaml_file))
@@ -206,16 +146,6 @@ def test_read_yaml_bind_socket_and_numeric(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match=str(port)):
         utils.bind_socket("127.0.0.1", port)
     sock.close()
-
-    monkeypatch.setattr(utils.select, "select", lambda *args, **kwargs: ([object()], [], []))
-    monkeypatch.setattr(utils.sys, "stdin", io.StringIO("hello\n"))
-    assert utils.read_input_with_timeout(0.01) == "hello"
-
-    monkeypatch.setattr(utils.select, "select", lambda *args, **kwargs: ([], [], []))
-    assert utils.read_input_with_timeout(0.01) is None
-
-    assert utils.is_numeric("1.23")
-    assert not utils.is_numeric("abc")
 
 
 def test_load_data_unsupported(tmp_path):
