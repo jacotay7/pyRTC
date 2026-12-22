@@ -48,7 +48,7 @@ class _Loop:
     def get_property(self, name):
         return self.properties[name]
 
-    def run(self, name):
+    def run(self, name, timeout=None):
         self.calls.append(("run", name))
 
 
@@ -64,7 +64,7 @@ class _Slopes:
     def get_property(self, name):
         return self.properties[name]
 
-    def run(self, name):
+    def run(self, name, timeout=None):
         self.calls.append(("run", name))
 
 
@@ -224,6 +224,43 @@ def test_interrupted_ncpa_optimizer_restores_the_correction(monkeypatch, tmp_pat
     else:
         assert len(wfc_stream.writes) == 2  # the trial and the restore
         np.testing.assert_array_equal(wfc_stream.writes[-1], before)
+
+
+def test_pid_optimizer_tunes_an_in_process_loop(monkeypatch):
+    """The optimizers also take components of the same process (#244)."""
+    from pyrtc.loop import Loop
+    from testsupport import private_stream
+
+    module = importlib.import_module("pyrtc.hardware.pid_optimizer")
+    monkeypatch.setattr(module, "open_stream", lambda name, **kw: _Stream(0.5))
+    signal = private_stream("signal", (6,), np.float32)
+    wfc = private_stream("wfc", (4,), np.float32)
+    loop = Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+        }
+    )
+    try:
+        optimizer = module.PIDOptimizer(
+            {"num_steps": 3, "num_reads": 1, "max_p_gain": 0.4, "functions": []}, loop
+        )
+        optimizer.optimize()
+        best = optimizer.study.best_params
+        assert (loop.p_gain, loop.i_gain) == (best["p_gain"], best["i_gain"])
+        assert loop.running
+        with pytest.raises(AttributeError):
+            optimizer.loop.set_property("p_gian", 0.1)
+    finally:
+        loop.close()
+
+
+def test_component_control_keeps_a_process_handle():
+    from pyrtc.optimizer import component_control
+
+    loop = _Loop()
+    assert component_control(loop) is loop
 
 
 def test_optimizer_does_not_start_when_the_loop_does_not_answer(monkeypatch):

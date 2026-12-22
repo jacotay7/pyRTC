@@ -53,9 +53,13 @@ itself stays in your session, because it needs a handle on each of them:
       optimizer = PIDOptimizer({"num_steps": 50, "functions": []}, manager.get_component("loop"))
       optimizer.optimize()
 
-The optimizers in ``pyrtc.hardware`` need components in ``hard-rtc`` mode: they use the
-``run``, ``get_property`` and ``set_property`` calls of the process handle, which
-in-process components do not have.
+The optimizers in ``pyrtc.hardware`` work the same way with ``soft-rtc`` components, or
+with a ``Loop`` and ``SlopesProcess`` you built yourself. They control a component through
+the ``run``, ``get_property`` and ``set_property`` calls of its process handle;
+``component_control`` gives an in-process component the same three calls. Use it in your
+own optimizers so that they work in both modes.
+
+.. autofunction:: component_control
 
 Implementation Notes
 --------------------

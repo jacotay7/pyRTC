@@ -527,6 +527,55 @@ def test_settle_frames_cover_pipeline_lag(fake_ao_system, caplog):
     np.testing.assert_allclose(loop.im, true_im, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize("method", ["push-pull", "hadamard"])
+@pytest.mark.parametrize("noise", [0.0, 0.01])
+def test_late_pokes_are_measured_again(method, noise, monkeypatch, caplog):
+    """A poke the corrector applies too late must not corrupt the IM (#248)."""
+    true_im = _true_im(num_signals=30, num_modes=8)
+    loop, _ = _synchronous_loop(true_im, noise=noise, num_iters_im=3, method=method)
+    send = loop.send_to_wfc
+    late, sent = {3, 8, 13}, []  # a pull, a push and another pull
+    applied_late = []
+
+    def send_to_wfc(correction, **kwargs):
+        sent.append(1)
+        if len(sent) - 1 in late:
+            applied_late.append(np.array(correction))
+            return  # the frames of this poke still show the previous one
+        send(correction, **kwargs)
+
+    monkeypatch.setattr(loop, "send_to_wfc", send_to_wfc)
+    with caplog.at_level("WARNING", logger="pyrtc"):
+        (loop.hadamard_im if method == "hadamard" else loop.push_pull_im)()
+
+    assert len(applied_late) == 3
+    tolerance = 1e-4 if noise == 0 else 6 * noise / loop.poke_amp / np.sqrt(3)
+    np.testing.assert_allclose(loop.im, true_im, atol=tolerance)
+    assert "3 of 8 calibration pokes" in caplog.text
+
+
+def test_a_nonlinear_mode_is_not_mistaken_for_a_late_poke(monkeypatch, caplog):
+    """A push-pull asymmetry that repeats is the sensor's, not a late frame."""
+    true_im = _true_im(num_signals=30, num_modes=8)
+    loop, _ = _synchronous_loop(true_im)
+    curvature = np.zeros(30)
+    curvature[:5] = 50.0
+    linear, last = loop._next_signal, {}
+    send = loop.send_to_wfc
+    monkeypatch.setattr(
+        loop, "send_to_wfc", lambda c, **kw: (last.update(c=np.array(c)), send(c, **kw))
+    )
+    monkeypatch.setattr(
+        loop,
+        "_next_signal",
+        lambda *a, **kw: linear(*a, **kw) + curvature * last["c"].ravel()[2] ** 2,
+    )
+    with caplog.at_level("WARNING", logger="pyrtc"):
+        loop.push_pull_im()
+    np.testing.assert_allclose(loop.im, true_im, atol=1e-4)
+    assert "calibration pokes" not in caplog.text.lower()
+
+
 def _synchronous_loop(true_im, *, noise=0.0, num_iters_im=1, seed=0, method="push-pull"):
     """A Loop whose signal is computed on read from the last command (no threads)."""
     rng = np.random.default_rng(seed)

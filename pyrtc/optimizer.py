@@ -24,6 +24,48 @@ def _create_study():
     return optuna.create_study(direction="maximize", sampler=optuna.samplers.CmaEsSampler())
 
 
+# Seconds a component may take to reload its calibration for a trial (loading an
+# IM also recomputes the control matrix, which can exceed the RPC timeout).
+RELOAD_TIMEOUT = 60.0
+
+
+class _InProcessControl:
+    """The control calls of a hard-RTC handle, for a component in this process.
+
+    Offers ``run``, ``get_property`` and ``set_property`` like
+    :class:`pyrtc.rpc.HardwareLauncher`, except that a failing call raises its
+    own exception. ``timeout`` is accepted and has no effect.
+    """
+
+    def __init__(self, component) -> None:
+        self.component = component
+
+    def run(self, function, *args, timeout=None, **kwargs):
+        result = getattr(self.component, function)(*args, **kwargs)
+        return 1 if result is None else result
+
+    def get_property(self, property):
+        return getattr(self.component, property)
+
+    def set_property(self, property, value, timeout=None):
+        getattr(self.component, property)  # an unknown name is a mistake, as over RPC
+        setattr(self.component, property, value)
+        return 1
+
+
+def component_control(component):
+    """Return a handle with ``run``, ``get_property`` and ``set_property``.
+
+    Hard-RTC handles have these methods and are returned as they are; a
+    component in this process is wrapped. An optimizer written against the
+    three calls therefore works in both modes.
+    """
+
+    if all(hasattr(component, name) for name in ("run", "get_property", "set_property")):
+        return component
+    return _InProcessControl(component)
+
+
 class Optimizer(Component):
     """
     Abstract Optuna-backed optimization driver.
@@ -179,7 +221,7 @@ class Optimizer(Component):
         for name, value in properties.items():
             self.loop.set_property(name, value)
         if reload:
-            self.loop.run(reload)
+            self.loop.run(reload, timeout=RELOAD_TIMEOUT)
         self.loop.run("flatten")
         if running:
             self.loop.run("start")

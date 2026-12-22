@@ -9,7 +9,7 @@ supervised commissioning or laboratory retuning.
 import numpy as np
 
 from pyrtc.logging_utils import get_logger
-from pyrtc.optimizer import Optimizer
+from pyrtc.optimizer import Optimizer, component_control
 from pyrtc.streams import open_stream
 from pyrtc.utils import set_from_config
 
@@ -30,7 +30,7 @@ class PIDOptimizer(Optimizer):
     def __init__(self, conf, loop) -> None:
         try:
             super().__init__(conf)
-            self.loop = loop
+            self.loop = component_control(loop)
 
             self.mode = "strehl"
             self.strehl_shm = open_stream(self.input_stream_name("strehl"), readonly=True)

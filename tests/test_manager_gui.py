@@ -1,4 +1,7 @@
 import copy
+import math
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -370,8 +373,8 @@ def test_manager_adapter_runs_zero_arg_component_function_on_hard_runtime():
             self.calls = []
             self.last_error = None
 
-        def run(self, function_name):
-            self.calls.append(function_name)
+        def run(self, function_name, timeout=None):
+            self.calls.append((function_name, timeout))
             return 1
 
     class _FakeComponentClass:
@@ -401,7 +404,47 @@ def test_manager_adapter_runs_zero_arg_component_function_on_hard_runtime():
     result = adapter.run_component_function("wfc", "flatten")
 
     assert result == 1
-    assert launcher.calls == ["flatten"]
+    assert launcher.calls == [("flatten", math.inf)]  # not the 0.25 s RPC timeout
+
+
+def test_a_long_function_of_a_hard_component_can_finish_or_be_stopped(tmp_path):
+    """compute_im outlasts the RPC timeout, and Stop ends one that hangs (#246)."""
+    config_path, names = private_synthetic_config(tmp_path, include_psf=False)
+    adapter = ManagerAdapter()
+    adapter.load_config(str(config_path))
+    adapter.config["manager"]["component_modes"] = {"loop": "hard-rtc"}
+    outcome = []
+
+    def _calibrate():
+        try:
+            outcome.append(adapter.run_component_function("loop", "compute_im"))
+        except RuntimeError as exc:
+            outcome.append(exc)
+
+    try:
+        adapter.start()
+        manager = adapter.manager
+        loop = manager.get_component("loop")
+        loop.set_property("num_iters_im", 400, timeout=10)
+        start = time.monotonic()
+        _calibrate()
+        assert outcome == [1]
+        assert time.monotonic() - start > manager.runtimes["loop"].rpc_timeout
+
+        loop.set_property("num_iters_im", 10**9, timeout=10)
+        thread = threading.Thread(target=_calibrate, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not loop.busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert manager.status()["components"]["loop"]["state"] == "running"  # busy, not failed
+        adapter.stop()
+        thread.join(15)
+        assert not thread.is_alive()
+        assert isinstance(outcome[1], RuntimeError)
+    finally:
+        adapter.close()
+        clear_shms(names.values())
 
 
 def test_manager_adapter_adds_custom_component_and_connection():

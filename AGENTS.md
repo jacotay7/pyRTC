@@ -331,6 +331,13 @@ ruff check . && ruff format --check .    # lint, as in CI
   `testsupport.drain_in_flight_signal(loop)` first; without it the SPECULA
   PYWFS convergence test failed about 3 runs in 4 once the M2C fix (#178)
   made that poke frame larger.
+- `Loop._push_pull_responses` finds late pokes by comparing the push/pull mean
+  of every pattern with the median over all patterns (#248). It cannot see a
+  settle time that is too short for *every* poke; `check_round_trip()` covers
+  that. A new poke-based calibration should go through it.
+- Calls through `HardwareLauncher.run` end after `rpc_timeout` (0.25 s) unless
+  they pass `timeout`, and a timed-out child is still busy, so the next call
+  fails too. Pass `timeout` for anything that calibrates or loads files.
 - Science cameras publish `strehl`/`tiptilt` from one place only:
   `ScienceCamera.compute_strehl` in `integrate` (peak-based, aocore
   CONVENTIONS 4.2). Optimizers read `strehl` as their objective. SPECULA's
@@ -461,9 +468,12 @@ ruff check . && ruff format --check .    # lint, as in CI
   `NUMBA_CACHE_DIR` somewhere private for such scripts, or clear the
   `__pycache__` afterwards.
 - numba's `workqueue` threading layer crashes the process when two threads
-  call `parallel=True` kernels at once; `omp` and `tbb` are safe. Only the WFS
-  thread runs one today (`rotate_image_jit`). A parallel kernel on a second
-  component thread must require a thread-safe layer (#104).
+  call `parallel=True` kernels at once; `omp` and `tbb` are safe. The WFS
+  thread runs one (`rotate_image_jit`), so a parallel kernel on another
+  component thread must require a thread-safe layer, as the correlation
+  centroider does (`slopes_process.threadsafe_numba_layer`, #104). Use a
+  separate function for a parallel variant, not `jit(parallel=True)` on the
+  same one: both would share one on-disk cache entry.
 
 ## Maintainer guidance
 

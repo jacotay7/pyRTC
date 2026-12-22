@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ast import literal_eval
 import inspect
+import math
 from pathlib import Path
 import re
 import shutil
@@ -862,7 +863,9 @@ class ManagerAdapter:
             )
 
         if runtime.mode == "hard-rtc" and hasattr(target, "run"):
-            result = target.run(function_name)
+            # A calibration takes minutes. No limit: the call ends when the
+            # child answers or its process does, e.g. when the user presses Stop.
+            result = target.run(function_name, timeout=math.inf)
             if result == -1 and getattr(target, "last_error", None):
                 raise RuntimeError(target.last_error)
             self._last_status = manager.status()

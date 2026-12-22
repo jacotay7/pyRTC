@@ -7,7 +7,7 @@ around a known-stable reconstructor.
 """
 
 from pyrtc.logging_utils import get_logger
-from pyrtc.optimizer import Optimizer
+from pyrtc.optimizer import RELOAD_TIMEOUT, Optimizer, component_control
 from pyrtc.streams import open_stream
 from pyrtc.utils import set_from_config
 
@@ -27,7 +27,7 @@ class LoopOptimizer(Optimizer):
     def __init__(self, conf, loop) -> None:
         try:
             super().__init__(conf)
-            self.loop = loop
+            self.loop = component_control(loop)
 
             self.strehl_shm = open_stream(self.input_stream_name("strehl"), readonly=True)
             self.min_gain = set_from_config(conf, "min_gain", 0.3)
@@ -83,7 +83,7 @@ class LoopOptimizer(Optimizer):
             self.loop.set_property(
                 "leaky_gain", trial.suggest_float("leaky_gain", 0, self.max_leak)
             )
-            self.loop.run("load_im")
+            self.loop.run("load_im", timeout=RELOAD_TIMEOUT)
             self.logger.info("Applied loop optimizer trial")
         except Exception:
             self.logger.exception("Failed to apply loop optimizer trial")
@@ -99,7 +99,7 @@ class LoopOptimizer(Optimizer):
             self.loop.set_property("gain", self.study.best_params["gain"])
             self.loop.set_property("leaky_gain", self.study.best_params["leaky_gain"])
 
-            self.loop.run("load_im")
+            self.loop.run("load_im", timeout=RELOAD_TIMEOUT)
             self.logger.info("Applied optimum loop hyperparameters")
         except Exception:
             self.logger.exception("Failed to apply optimum loop hyperparameters")

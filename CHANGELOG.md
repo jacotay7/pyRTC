@@ -6,6 +6,13 @@ All notable changes to `pyrtcao` will be documented in this file.
 
 ### Added
 
+- **`slopes.num_threads` for the correlation centroider (#104).** Splits the
+  sub-aperture rows over several threads with identical slopes: about 3x
+  faster on 4 threads at 60x60 sub-apertures. Default 1. It needs numba's
+  `omp` or `tbb` threading layer.
+- The optimizers in `pyrtc.hardware` accept components of the same process, not
+  only hard-RTC handles (#244). `pyrtc.optimizer.component_control()` does the
+  same for your own optimizers.
 - **CACOFONI interaction matrices (`im_method: cacofoni`).** Measures the IM
   on sky by modulating every mode at its own frequency (Zhang et al.,
   AJ 172, 304), for systems without a calibration source such as adaptive
@@ -124,6 +131,15 @@ All notable changes to `pyrtcao` will be documented in this file.
 
 ### Fixed
 
+- **Late calibration pokes no longer corrupt the interaction matrix (#248).**
+  On a busy machine a poke could be averaged before the signal showed it, which
+  silently spoiled its column. `push-pull` and `hadamard` calibrations now
+  recognise such pokes, measure them again and log them.
+- The manager GUI can run long functions such as `compute_im` on a hard-RTC
+  component; they were reported as failed after `manager.rpc_timeout` (0.25 s)
+  while they went on (#246). Stop ends them.
+- The hardware optimizers wait up to 60 s for a hard-RTC component to reload its
+  calibration instead of `manager.rpc_timeout`.
 - **SPECULA examples now correct turbulence (#175).** With
   `use_atmosphere: true`, closing the loop lowered the Strehl (SHWFS
   0.05 -> 0.01) instead of raising it. Two causes:

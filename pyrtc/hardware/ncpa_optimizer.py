@@ -10,7 +10,7 @@ import numpy as np
 
 from pyrtc.calibration import read_calibration_array, save_calibration
 from pyrtc.logging_utils import get_logger
-from pyrtc.optimizer import Optimizer
+from pyrtc.optimizer import RELOAD_TIMEOUT, Optimizer, component_control
 from pyrtc.streams import open_stream
 from pyrtc.utils import (
     get_tmp_filepath,
@@ -34,8 +34,8 @@ class NCPAOptimizer(Optimizer):
     def __init__(self, conf, loop, slopes) -> None:
         try:
             super().__init__(conf)
-            self.loop = loop
-            self.slopes = slopes
+            self.loop = component_control(loop)
+            self.slopes = component_control(slopes)
             self.wfc_shm = open_stream(self.input_stream_name("wfc"))
             self.wfc_dims = tuple(self.wfc_shm.shape)
             self.wfc_dtype = np.dtype(self.wfc_shm.dtype)
@@ -82,7 +82,7 @@ class NCPAOptimizer(Optimizer):
     def restore_state(self, state):
         if self.is_cl:
             self.slopes.set_property("ref_slopes_file", self.ref_slopes_file)
-            self.slopes.run("load_ref_slopes")
+            self.slopes.run("load_ref_slopes", timeout=RELOAD_TIMEOUT)
         else:
             self.write_stream("wfc", state)
 
@@ -99,7 +99,7 @@ class NCPAOptimizer(Optimizer):
                 ref_slopes = self.orig_ref_slopes + ref_slopes_adjust
                 save_calibration(self.new_ref_slopes_file, ref_slopes, "ref_slopes")
                 self.slopes.set_property("ref_slopes_file", self.new_ref_slopes_file)
-                self.slopes.run("load_ref_slopes")
+                self.slopes.run("load_ref_slopes", timeout=RELOAD_TIMEOUT)
                 self.slopes.set_property("ref_slopes_file", self.ref_slopes_file)
                 self.logger.info("Applied NCPA trial in closed-loop mode")
             else:
@@ -128,7 +128,7 @@ class NCPAOptimizer(Optimizer):
                     save_calibration(self.new_ref_slopes_file, ref_slopes, "ref_slopes")
                     self.slopes.set_property("ref_slopes_file", self.new_ref_slopes_file)
 
-                self.slopes.run("load_ref_slopes")
+                self.slopes.run("load_ref_slopes", timeout=RELOAD_TIMEOUT)
                 self.slopes.set_property("ref_slopes_file", self.ref_slopes_file)
                 self.logger.info(
                     "Applied optimum NCPA correction in closed-loop mode overwrite=%s", overwrite
