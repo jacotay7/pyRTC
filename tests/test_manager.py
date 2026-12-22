@@ -2,6 +2,7 @@ import copy
 import logging
 import signal
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -271,6 +272,7 @@ def test_status_reports_component_safety(private_system):
     assert components["wfs"]["safety"] is None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGTERM to handle")
 def test_terminated_hard_component_still_closes(private_system):
     """SIGTERM ends a child through its ``close()``, so the device is released."""
     config_path, _names = private_system
