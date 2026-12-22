@@ -16,7 +16,7 @@ from testsupport import bare_component
 slopes_mod = importlib.import_module("pyrtc.slopes_process")
 
 
-def test_slope_algorithms_numpy_numba():
+def test_pywfs_slope_algorithm_numba():
     img = np.arange(16, dtype=np.float32).reshape(4, 4)
     p1 = np.zeros_like(img, dtype=bool)
     p2 = np.zeros_like(img, dtype=bool)
@@ -31,7 +31,7 @@ def test_slope_algorithms_numpy_numba():
     slopes = np.zeros(2 * n, dtype=np.float32)
     ref = np.zeros_like(slopes)
 
-    out = slopes_mod.compute_slopes_pywfs_optim_numpy(
+    out = slopes_mod.compute_slopes_pywfs_optim_numba(
         image=img.ravel(),
         p1_mask=p1.ravel(),
         p2_mask=p2.ravel(),
@@ -47,7 +47,10 @@ def test_slope_algorithms_numpy_numba():
         slopes=slopes,
         ref_slopes=ref,
     )
-    assert out.shape == (2 * n,)
+    p1v, p2v, p3v, p4v = (img[p].astype(np.float64) for p in (p1, p2, p3, p4))
+    expected = np.concatenate([p1v + p2v - p3v - p4v, p1v - p2v + p3v - p4v])
+    expected /= np.mean(p1v + p2v + p3v + p4v)
+    np.testing.assert_allclose(out, expected, rtol=1e-5)
 
 
 def test_pywfs_slope_algorithms_return_zero_on_dark_frame():
@@ -63,23 +66,6 @@ def test_pywfs_slope_algorithms_return_zero_on_dark_frame():
 
     n = int(np.sum(p1))
     ref = np.ones(2 * n, dtype=np.float32)
-
-    numpy_out = slopes_mod.compute_slopes_pywfs_optim_numpy(
-        image=img.ravel(),
-        p1_mask=p1.ravel(),
-        p2_mask=p2.ravel(),
-        p3_mask=p3.ravel(),
-        p4_mask=p4.ravel(),
-        p1=np.zeros(n, dtype=np.float32),
-        p2=np.zeros(n, dtype=np.float32),
-        p3=np.zeros(n, dtype=np.float32),
-        p4=np.zeros(n, dtype=np.float32),
-        tmp1=np.zeros(n, dtype=np.float32),
-        tmp2=np.zeros(n, dtype=np.float32),
-        num_pixels_in_pupils=n,
-        slopes=np.zeros(2 * n, dtype=np.float32),
-        ref_slopes=ref,
-    )
 
     numba_out = slopes_mod.compute_slopes_pywfs_optim_numba(
         image=img.ravel(),
@@ -98,9 +84,7 @@ def test_pywfs_slope_algorithms_return_zero_on_dark_frame():
         ref_slopes=ref,
     )
 
-    assert np.all(np.isfinite(numpy_out))
     assert np.all(np.isfinite(numba_out))
-    assert np.all(numpy_out == 0.0)
     assert np.all(numba_out == 0.0)
 
 

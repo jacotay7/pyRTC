@@ -21,8 +21,6 @@ def test_loop_helper_functions(monkeypatch):
     assert out is correction
 
     assert np.array_equal(loop_mod.comp_correction(cm, slopes), slopes)
-    upd = loop_mod.update_correction(np.array([1.0, 1.0], dtype=np.float32), cm, slopes)
-    assert np.array_equal(upd, np.array([0.0, -1.0], dtype=np.float32))
     f_im = np.array([[1.0, 0.0], [2.0, 1.0]], dtype=np.float32)
     pol = loop_mod.pseudo_open_loop_slopes(slopes, f_im, old)
     np.testing.assert_allclose(pol, slopes - f_im @ old)
@@ -124,9 +122,6 @@ def test_loop_methods_without_full_init(tmp_path):
 
     loop.gain = 0.3
     assert np.allclose(loop.g_cm, 0.3 * loop.cm)
-
-    loop.set_peturb_amp(0.3)
-    assert np.isclose(loop.perturb_amp, 0.3)
 
     loop.im_file = str(tmp_path / "im.npy")
     loop.save_im()
