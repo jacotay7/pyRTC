@@ -493,10 +493,17 @@ class Loop(Component):
             self.name = "Loop"
             self.conf = conf
 
-            # Read wfs signal's metadata and open a stream to the shared memory
-            self.signal_shm = open_stream(
-                self.input_stream_name("signal"), gpu_device=self.gpu_device
-            )
+            if self.gpu_device is not None:
+                # The integrators are numba kernels, which cannot take the torch
+                # tensors that a GPU-attached stream returns.
+                self.logger.warning(
+                    "Loop integrators run on the CPU; ignoring gpu_device=%s", self.gpu_device
+                )
+                self.gpu_device = None
+
+            # Read wfs signal's metadata and open a stream to the shared memory.
+            # A GPU-backed signal is read through its CPU mirror.
+            self.signal_shm = open_stream(self.input_stream_name("signal"))
             self.signal_shape = tuple(self.signal_shm.shape)
             self.signal_dtype = np.dtype(self.signal_shm.dtype)
             self.register_input_stream("signal", self.signal_shm)
@@ -504,7 +511,15 @@ class Loop(Component):
             self.null_signal = np.zeros(self.signal_shape, dtype=self.signal_dtype)
 
             # Read wfc metadata and open a stream to the shared memory
-            self.wfc_shm = open_stream(self.output_stream_name("wfc"), gpu_device=self.gpu_device)
+            self.wfc_shm = open_stream(self.output_stream_name("wfc"))
+            if self.wfc_shm.gpu_enabled:
+                # A CPU write reaches only the mirror, so the corrector would
+                # keep reading its old command from the GPU.
+                self.wfc_shm.close()
+                raise ValueError(
+                    f"Stream {self.output_stream_name('wfc')!r} is GPU-backed, and the loop can "
+                    "only write CPU streams; create it without gpu_device"
+                )
             self.wfc_shape = tuple(self.wfc_shm.shape)
             self.wfc_dtype = np.dtype(self.wfc_shm.dtype)
             self.register_output_stream("wfc", self.wfc_shm)

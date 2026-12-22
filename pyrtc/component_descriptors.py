@@ -819,7 +819,10 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=0,
             ),
             ConfigFieldDescriptor(
-                "gpu_device", "str | None", "Optional GPU device identifier.", default=None
+                "gpu_device",
+                "str | None",
+                "Ignored with a warning: the integrators run on the CPU.",
+                default=None,
             ),
         ),
         worker_functions=(
@@ -958,7 +961,10 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=0,
             ),
             ConfigFieldDescriptor(
-                "gpu_device", "str | None", "Optional GPU device identifier.", default=None
+                "gpu_device",
+                "str | None",
+                "Ignored with a warning: correctors run on the CPU.",
+                default=None,
             ),
         ),
         worker_functions=("send_to_hardware",),

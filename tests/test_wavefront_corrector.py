@@ -225,6 +225,18 @@ def test_command_limits_apply_to_the_flat_and_combine_with_cap(monkeypatch):
         wfc.close()
 
 
+def test_corrector_ignores_gpu_device(monkeypatch, caplog):
+    """Its kernel is numba, and the loop writes commands from the CPU."""
+    monkeypatch.setattr("pyrtc.component.normalize_gpu_device", lambda device, *_: device)
+    wfc = _limited_wfc(monkeypatch, gpu_device="cuda:0")
+    try:
+        assert wfc.gpu_device is None
+        assert "ignoring gpu_device=cuda:0" in caplog.text
+        assert np.allclose(_apply(wfc, [1.0, 2.0, 3.0, 4.0]), [1.0, 2.0, 3.0, 4.0])
+    finally:
+        wfc.close()
+
+
 def test_set_command_limits_at_run_time_and_validation(monkeypatch):
     wfc = _limited_wfc(monkeypatch)
     try:

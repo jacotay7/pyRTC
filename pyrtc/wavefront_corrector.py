@@ -146,6 +146,14 @@ class WavefrontCorrector(Component):
         try:
             super().__init__(conf)
 
+            if self.gpu_device is not None:
+                # The per-frame kernel is numba and needs NumPy arrays, and the
+                # loop writes its commands from the CPU.
+                self.logger.warning(
+                    "Wavefront correctors run on the CPU; ignoring gpu_device=%s", self.gpu_device
+                )
+                self.gpu_device = None
+
             self.name = conf["name"]
             self.num_actuators = conf["num_actuators"]
             self.num_modes = conf["num_modes"]
@@ -158,14 +166,13 @@ class WavefrontCorrector(Component):
                 self.output_stream_name("wfc"),
                 (self.num_modes,),
                 np.float32,
-                gpu_device=self.gpu_device,
             )
             self.register_output_stream("wfc", self.correction_vector)
             # The corrector also consumes the commands the loop writes to the
             # same stream; as a registered input it forwards their frame id
             # to ``wfc_2d``.
             self.register_input_stream("wfc", self.correction_vector)
-            # Pre-allocated hot-path read buffer (ignored for GPU streams).
+            # Pre-allocated hot-path read buffer.
             self._wfc_buffer = np.empty((self.num_modes,), dtype=np.float32)
             self.correction_vector_2d = None
 
@@ -329,7 +336,6 @@ class WavefrontCorrector(Component):
                     self.output_stream_name("wfc_2d"),
                     self.layout.shape,
                     np.float32,
-                    gpu_device=self.gpu_device,
                 )
                 self.register_output_stream("wfc_2d", self.correction_vector_2d)
                 self.write_stream("wfc_2d", np.zeros(self.layout.shape, dtype=np.float32))
