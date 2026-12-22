@@ -19,7 +19,9 @@ IM as ``pinv(IM_source) @ IM_target``. Each frame, with offload gain ``g``:
     offload   += g * pinv(C) @ source_out
 
 The target takes over, at rate ``g``, the part of the source command it can
-represent, and the source is left with the rest. A configured ``gain``
+represent, and the source is left with the rest. An all-zero loop command is
+a flatten (``Loop.flatten``, the watchdog's ``flatten``): it clears ``offload``,
+so every corrector goes to its flat. A configured ``gain``
 takes effect once the coupling is set, so calibrate the IM first (its pokes
 must reach the correctors unchanged), then call ``set_coupling_from_im``.
 
@@ -207,9 +209,14 @@ class CorrectorSplitter(Component):
         return stream
 
     def split_command(self, command) -> dict[str, np.ndarray]:
-        """Return each corrector's command for one loop command (applies offload)."""
+        """Return each corrector's command for one loop command (applies offload).
+
+        An all-zero command flattens: it clears the offloaded state first.
+        """
 
         command = np.asarray(command, dtype=np.float64).reshape(self.num_modes)
+        if not command.any():
+            self.reset_offload()
         parts = {
             target["name"]: command[target["start"] : target["start"] + target["modes"]].copy()
             for target in self.targets

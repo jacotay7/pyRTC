@@ -305,7 +305,8 @@ set it from the IM:
 ``coupling`` can also be given in the config, as a matrix or a ``.npy`` file.
 For tip-tilt offload to a two-mode stage, it has non-zero rows only for the
 DM's tip and tilt modes. ``reset_offload()`` hands everything back to the
-source.
+source. Flattening the loop (``loop.flatten()``, or the watchdog's ``flatten``
+action) clears the offload too, so every corrector goes to its flat.
 
 Boston Micromachines DMs
 ------------------------

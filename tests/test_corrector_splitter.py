@@ -73,6 +73,35 @@ def test_offload_preserves_the_wavefront_and_moves_content_to_the_target(make_sp
     np.testing.assert_allclose(parts["tweeter"], [0.0, 0.0, 0.0], atol=1e-6)
 
 
+def test_loop_flatten_flattens_every_corrector_despite_offload(make_splitter):
+    """The watchdog's ``flatten`` goes through ``Loop.flatten`` (a zero command)."""
+    from pyrtc.loop import Loop
+
+    splitter, outputs = make_splitter(
+        offload={"source": "tweeter", "target": "woofer", "gain": 0.2, "coupling": np.eye(3, 2)}
+    )
+    signal = private_stream("signal", (5,), "float32")
+    loop = Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": splitter.correction_vector.name},
+            "functions": [],
+        }
+    )
+    try:
+        for _ in range(50):
+            splitter.write_stream("wfc", np.array([0, 0, 1, 1, 1], dtype=np.float32))
+            splitter.split()
+        np.testing.assert_allclose(outputs["woofer_wfc"].read(), [1, 1], atol=1e-3)
+
+        loop.flatten()
+        splitter.split()  # the only command after the loop stops
+        np.testing.assert_array_equal(outputs["woofer_wfc"].read(), [0, 0])
+        np.testing.assert_array_equal(outputs["tweeter_wfc"].read(), [0, 0, 0])
+    finally:
+        loop.close()
+
+
 def test_offload_leaves_what_the_target_cannot_represent(make_splitter):
     splitter, _ = make_splitter(offload={"source": "tweeter", "target": "woofer"})
     splitter.set_coupling(np.array([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]))
