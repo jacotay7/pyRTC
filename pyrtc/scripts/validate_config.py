@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 
+import yaml
+
 from pyrtc.config_schema import collect_config_warnings, read_system_config
 from pyrtc.utils import ConfigValidationError
 
@@ -51,7 +53,7 @@ def main(argv=None) -> int:
 
     try:
         normalized_conf = read_system_config(args.config, validate=True)
-    except (ConfigValidationError, OSError, ValueError) as exc:
+    except (ConfigValidationError, OSError, ValueError, yaml.YAMLError) as exc:
         payload = _error_payload(args.config, exc)
         if args.output_format == "json":
             print(json.dumps(payload, indent=2, sort_keys=True))

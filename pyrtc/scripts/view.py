@@ -1,7 +1,10 @@
 """Command-line entrypoint for the pyrtc mosaic viewer."""
 
 import argparse
+import re
 import sys
+
+import numpy as np
 
 from pyrtc.logging_utils import add_logging_cli_args, configure_logging_from_args
 import pyrtc.utils as utils
@@ -34,7 +37,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--fps", type=int, default=30, help="Refresh rate in frames per second")
-    parser.add_argument("--affinity", type=int, default=0, help="CPU affinity index")
+    parser.add_argument(
+        "--affinity",
+        type=int,
+        default=None,
+        help="Pin the viewer to this CPU core (default: not pinned)",
+    )
     parser.add_argument(
         "--geometry",
         default="square",
@@ -56,11 +64,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _plain_negative_numbers(argv):
+    """Rewrite ``-1e-6`` as ``-0.000001``.
+
+    argparse before Python 3.14 takes a negative number in exponent notation
+    for an unknown option.
+    """
+
+    rewritten = []
+    for token in argv:
+        if re.fullmatch(r"-(\d+\.?\d*|\.\d+)[eE][+-]?\d+", token):
+            token = np.format_float_positional(float(token), trim="0")
+        rewritten.append(token)
+    return rewritten
+
+
 def main(argv=None) -> int:
     """Parse viewer arguments, validate them, and launch the Qt viewer."""
 
     parser = _build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_plain_negative_numbers(sys.argv[1:] if argv is None else argv))
     logger = configure_logging_from_args(args, app_name="pyrtc-view", component_name="viewer")
 
     try:
@@ -76,7 +99,8 @@ def main(argv=None) -> int:
         logger.error("Invalid viewer arguments: %s", exc)
         raise SystemExit(str(exc)) from exc
 
-    utils.set_affinity(args.affinity)
+    if args.affinity is not None:
+        utils.set_affinity(args.affinity)
     logger.info(
         "Launching viewer for streams=%s geometry=%s fps=%s", shm_names, args.geometry, args.fps
     )

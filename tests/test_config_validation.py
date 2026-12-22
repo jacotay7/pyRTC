@@ -453,3 +453,17 @@ def test_component_construction_logs_unknown_config_keys(tmp_path):
     assert messages == [
         "telemetry: unknown config key 'stream' is ignored by Telemetry (did you mean 'streams'?)"
     ]
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_validate_config_cli_reports_malformed_yaml(capsys, tmp_path, output_format):
+    config_path = tmp_path / "broken.yaml"
+    config_path.write_text("wfs: [unclosed\nloop: {", encoding="utf-8")
+
+    assert validate_config_cli.main([str(config_path), "--format", output_format]) == 1
+
+    out = capsys.readouterr().out
+    if output_format == "json":
+        assert json.loads(out)["valid"] is False
+    else:
+        assert out.startswith("Config invalid")

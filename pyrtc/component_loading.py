@@ -155,6 +155,7 @@ def import_symbol(path_or_name: str):
         module = importlib.import_module(module_name)
         return getattr(module, attr_name)
 
+    import_error: Exception | None = None
     for module_name in ("pyrtc.hardware", "pyrtc"):
         try:
             module = importlib.import_module(module_name)
@@ -171,8 +172,12 @@ def import_symbol(path_or_name: str):
                     return inner
                 continue
             return attr
-        except Exception:
-            continue
+        except Exception as exc:
+            # The name exists but its module does not import, usually because
+            # a vendor SDK is missing. That is what the user must be told.
+            import_error = import_error or exc
+    if import_error is not None:
+        raise ImportError(str(import_error)) from import_error
     raise ImportError(f"Unable to resolve component symbol '{path_or_name}'")
 
 

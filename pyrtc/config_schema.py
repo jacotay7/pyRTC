@@ -261,7 +261,7 @@ def _validate_component_class_and_streams(
         )
     except Exception as exc:
         raise ConfigValidationError(
-            f"{section_name}: unable to resolve class_name '{class_name}'"
+            f"{section_name}: unable to resolve class_name '{class_name}': {exc}"
         ) from exc
 
     descriptor = describe_component_class(component_class)
@@ -561,7 +561,7 @@ def _validate_resources_config(conf: Any) -> None:
             _resolve_class_symbol(class_name, class_file if isinstance(class_file, str) else None)
         except Exception as exc:
             raise ConfigValidationError(
-                f"resources.{resource_name}: unable to resolve class_name '{class_name}'"
+                f"resources.{resource_name}: unable to resolve class_name '{class_name}': {exc}"
             ) from exc
 
 
