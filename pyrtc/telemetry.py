@@ -33,6 +33,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import socket
 import threading
 import time
@@ -54,6 +55,9 @@ TELEMETRY_SESSION_SCHEMA_VERSION = 1
 #: Extra capacity allocated over the measured publication rate when a ring
 #: buffer is sized from ``seconds`` alone.
 RING_BUFFER_RATE_HEADROOM = 1.5
+
+# Default time ``save()`` waits for a stream's next frame before giving up.
+DEFAULT_CAPTURE_TIMEOUT = 30.0
 
 
 def _utc_now_iso() -> str:
@@ -88,6 +92,29 @@ def _host_metadata() -> dict:
 
 def _coerce_shape(shape) -> tuple[int, ...]:
     return tuple(int(axis) for axis in shape)
+
+
+def _json_default(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def _plain_json(value, what: str):
+    """Return ``value`` as plain JSON data, with numpy values converted.
+
+    Called before a capture starts, so that a value that cannot be stored is
+    reported before any frames are recorded rather than after.
+    """
+
+    try:
+        return json.loads(json.dumps(value, default=_json_default, sort_keys=True))
+    except (TypeError, ValueError) as exc:
+        raise TypeError(f"Telemetry {what} cannot be stored as JSON: {exc}") from exc
 
 
 def _build_session_directory(base_dir: Path, session_id: str) -> Path:
@@ -148,7 +175,7 @@ def _normalize_stream_specs(streams, num_frames, semantic_tags=None, sampling=No
                 "name": stream_name,
                 "frame_count": frame_count,
                 "semantic_tags": [str(tag) for tag in tags],
-                "sampling": stream_sampling,
+                "sampling": _plain_json(stream_sampling, f"sampling of '{stream_name}'"),
             }
         )
     return specs
@@ -283,6 +310,8 @@ class _StreamCapture:
         self.frame_ids = np.empty(self.frame_count, dtype=np.uint64)
         self.counts = np.empty(self.frame_count, dtype=np.uint64)
         self.missed_frames = 0
+        self.captured = 0
+        self.timed_out = False
         self._closed = False
 
     @classmethod
@@ -296,40 +325,75 @@ class _StreamCapture:
             shm.close()
             raise
 
-    def capture(self, start: threading.Barrier) -> None:
+    def capture(
+        self, start: threading.Barrier, stop: threading.Event, timeout: float | None
+    ) -> None:
+        """Record frames until the stream has enough, stalls, or ``stop`` is set."""
+
         start.wait()
-        for index in range(self.frame_count):
+        last_count = int(self.shm.count)
+        last_frame = time.monotonic()
+        while self.captured < self.frame_count and not stop.is_set():
             # One publication gives the frame together with its own write
             # time and frame id, never a later write's.
-            publication = self.shm.read_new_publication()
+            try:
+                publication = self.shm.read_after_publication(last_count, timeout=0.1)
+            except TimeoutError:
+                if timeout is not None and time.monotonic() - last_frame >= timeout:
+                    self.timed_out = True
+                    return
+                continue
+            last_frame = time.monotonic()
+            index = self.captured
             self.frames[index] = np.asarray(publication.payload, dtype=self.dtype)
             self.timestamps[index] = publication.write_time
             self.frame_ids[index] = publication.frame_id
             self.counts[index] = publication.count
             if index > 0:
-                self.missed_frames += publication.missed_publications
+                self.missed_frames += max(0, int(publication.count) - last_count - 1)
+            last_count = int(publication.count)
+            self.captured += 1
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
             self.shm.close()
 
+    def discard(self) -> None:
+        """Release the files, so Windows can delete them."""
+
+        for data in (getattr(self, "frames", None), getattr(self, "timestamps", None)):
+            if data is not None:
+                data._mmap.close()
+
     def finalize(self, session_dir) -> dict:
         self.frames.flush()
         self.timestamps.flush()
+        extra_metadata = None
+        if self.captured < self.frame_count:
+            extra_metadata = {"requested_frame_count": self.frame_count}
+            for path, data in (
+                (self.frames_path, self.frames),
+                (self.timestamps_path, self.timestamps),
+            ):
+                trimmed = path.with_suffix(".part.npy")
+                np.save(trimmed, data[: self.captured])
+                data._mmap.close()  # Windows cannot replace a mapped file
+                os.replace(trimmed, path)
         del self.frames
         del self.timestamps
-        np.save(self.frame_ids_path, self.frame_ids)
-        np.save(self.counts_path, self.counts)
+        np.save(self.frame_ids_path, self.frame_ids[: self.captured])
+        np.save(self.counts_path, self.counts[: self.captured])
         return _write_stream_metadata(
             session_dir,
             self.stream_dir,
             spec=self.spec,
             dtype=self.dtype,
             frame_shape=self.frame_shape,
-            frame_count=self.frame_count,
+            frame_count=self.captured,
             missed_frames=self.missed_frames,
             unique_str=self.unique_str,
+            extra_metadata=extra_metadata,
         )
 
 
@@ -386,7 +450,7 @@ def _write_stream_metadata(
     }
 
 
-def _capture_concurrently(captures) -> None:
+def _capture_concurrently(captures, timeout: float | None) -> None:
     """Capture every stream over one shared time window.
 
     Each stream gets its own reader thread, released together, so a session
@@ -394,14 +458,16 @@ def _capture_concurrently(captures) -> None:
     (pair them exactly with the recorded frame ids).
     """
     start = threading.Barrier(len(captures))
+    stop = threading.Event()
     errors = []
 
     def _run(capture):
         try:
-            capture.capture(start)
+            capture.capture(start, stop, timeout)
         except BaseException as exc:  # re-raised in the caller
             errors.append(exc)
             start.abort()
+            stop.set()
 
     threads = [
         threading.Thread(target=_run, args=(capture,), name=f"telemetry-{capture.name}")
@@ -409,8 +475,13 @@ def _capture_concurrently(captures) -> None:
     ]
     for thread in threads:
         thread.start()
-    for thread in threads:
-        thread.join()
+    try:
+        for thread in threads:
+            thread.join()
+    finally:  # e.g. Ctrl-C: do not leave the readers behind
+        stop.set()
+        for thread in threads:
+            thread.join()
     if errors:
         raise errors[0]
 
@@ -645,9 +716,12 @@ class Telemetry(Component):
             config_path=config_path,
             metadata=metadata,
         )
-        session_file = session_dir / "session.json"
-        with session_file.open("w", encoding="utf-8") as handle:
+        # The manifest makes the directory a session, so it appears complete
+        # or not at all.
+        partial_file = session_dir / "session.json.part"
+        with partial_file.open("w", encoding="utf-8") as handle:
             json.dump(session_manifest, handle, indent=2, sort_keys=True)
+        os.replace(partial_file, session_dir / "session.json")
         self.most_recent_save = str(session_dir.resolve())
         self.all_saves.append(self.most_recent_save)
         return self.most_recent_save
@@ -664,6 +738,7 @@ class Telemetry(Component):
         config=None,
         config_path: str | Path | None = None,
         metadata: dict | None = None,
+        timeout: float | None = DEFAULT_CAPTURE_TIMEOUT,
     ) -> str:
         """Save one or more streams into a NumPy-backed telemetry session.
 
@@ -687,15 +762,29 @@ class Telemetry(Component):
         config_path : str or Path, optional
             Optional config path to store in the session metadata.
         metadata : dict, optional
-            Arbitrary extra session metadata.
+            Arbitrary extra session metadata. Like ``config`` and
+            ``sampling``, it may hold numpy arrays and scalars; anything else
+            that JSON cannot hold raises ``TypeError`` before the capture.
+        timeout : float, optional
+            Give up on a stream after this many seconds without a new frame
+            (30 by default). ``None`` waits forever.
 
         Returns
         -------
         str
             Absolute path to the created telemetry session directory.
+
+        Raises
+        ------
+        TimeoutError
+            If a stream stopped publishing. The frames captured until then
+            are saved as a session, whose path is in the message and in
+            ``most_recent_save``.
         """
 
         component_logger = getattr(self, "logger", logger)
+        config = _plain_json(config, "config")
+        metadata = _plain_json(metadata, "metadata")
         specs = _normalize_stream_specs(
             streams, num_frames, semantic_tags=semantic_tags, sampling=sampling
         )
@@ -703,16 +792,24 @@ class Telemetry(Component):
         session_dir = _build_session_directory(self.data_dir, session_id)
         session_dir.mkdir(parents=True, exist_ok=False)
 
+        captures = []
         try:
             stream_records = []
-            captures = []
             try:
                 for spec in specs:
                     captures.append(_StreamCapture.open(spec, session_dir, unique_str))
-                _capture_concurrently(captures)
+                _capture_concurrently(captures, timeout)
             finally:
                 for capture in captures:
                     capture.close()
+
+            stalled = [capture for capture in captures if capture.timed_out]
+            progress = ", ".join(
+                f"'{capture.name}' ({capture.captured} of {capture.frame_count} frames)"
+                for capture in stalled
+            )
+            if stalled and not any(capture.captured for capture in captures):
+                raise TimeoutError(f"No new frame for {timeout:g} s on {progress}; nothing saved")
 
             for capture in captures:
                 stream_records.append(capture.finalize(session_dir))
@@ -730,20 +827,24 @@ class Telemetry(Component):
                 "Saved telemetry session %s streams=%s frames=%s path=%s",
                 session_id,
                 [spec["name"] for spec in specs],
-                [spec["frame_count"] for spec in specs],
+                [capture.captured for capture in captures],
                 self.most_recent_save,
             )
+            if stalled:
+                raise TimeoutError(
+                    f"No new frame for {timeout:g} s on {progress}; "
+                    f"saved what was captured to {self.most_recent_save}"
+                )
             return self.most_recent_save
         except Exception:
+            if not any(capture.captured for capture in captures):
+                for capture in captures:
+                    capture.discard()
+                shutil.rmtree(session_dir, ignore_errors=True)
             component_logger.exception(
                 "Failed to save telemetry streams %s", [spec["name"] for spec in specs]
             )
             raise
-
-    def save_session(self, streams, num_frames, **kwargs) -> str:
-        """Compatibility wrapper around :meth:`save`."""
-
-        return self.save(streams, num_frames, **kwargs)
 
     def save_configured_streams(self, num_frames, **kwargs) -> str:
         """Save the streams configured on this telemetry component.
@@ -918,6 +1019,9 @@ class Telemetry(Component):
         if not rings:
             raise ValueError("Telemetry ring buffer is not running")
         window = self._ring_seconds if seconds is None else float(seconds)
+        config = _plain_json(config, "config")
+        metadata = _plain_json(metadata, "metadata")
+        sampling = _plain_json(sampling, "sampling")
 
         for ring in rings:
             ring.lock.acquire()

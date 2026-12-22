@@ -31,7 +31,7 @@ One straightforward workflow is:
 	session_path = telemetry.save(
 		["wfs", "signal", "wfc", "psf_short"],
 		200,
-		semanticTags={
+		semantic_tags={
 			"wfs": ["wfs"],
 			"signal": ["signal", "slopes"],
 			"wfc": ["wfc", "control"],
@@ -39,6 +39,8 @@ One straightforward workflow is:
 		},
 	)
 	export_telemetry_session_to_aotpy(session_path, "synthetic_session.fits")
+
+If a stream publishes nothing for 30 s (``timeout=``; ``None`` waits forever), ``save()`` raises ``TimeoutError``. The frames captured until then are kept: the message and ``telemetry.most_recent_save`` give the session directory.
 
 The equivalent CLI is:
 

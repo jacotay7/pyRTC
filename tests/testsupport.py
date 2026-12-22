@@ -271,7 +271,7 @@ class StaticStream:
     def read(self, **_kwargs):
         return _np().copy(self.data)
 
-    def read_new_publication(self, **_kwargs):
+    def read_after_publication(self, _count, **_kwargs):
         import pyshmem
 
         self.count += 1

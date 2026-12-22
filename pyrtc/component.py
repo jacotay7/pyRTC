@@ -30,6 +30,16 @@ STREAM_WAIT_SLICE = 0.1
 # Default time ``close()`` waits for each worker thread to leave its function.
 DEFAULT_CLOSE_TIMEOUT = 2.0
 
+# Default time ``stop()`` waits for the worker functions to finish their frame.
+DEFAULT_STOP_TIMEOUT = 1.0
+
+
+class ComponentStoppedError(RuntimeError):
+    """Ends a worker's blocking read when its component is stopped.
+
+    Only raised in worker threads, whose loop catches it.
+    """
+
 
 class ComponentClosedError(RuntimeError):
     """Raised by a blocking read when its component is closed while waiting."""
@@ -142,6 +152,14 @@ class Component:
         self.work_threads = []
         self.worker_functions = []
         self._workers_lock = threading.Lock()
+        self._failing_workers = {}
+        self._worker_counts = {}
+        self._input_counts = {}
+        self._resumed = set()
+        # Thread id -> lock held by that worker during each call.
+        self._worker_locks = {}
+        # Stream name -> write count when stop() was called.
+        self._counts_at_stop = {}
         self.section_name = conf.get("_sectionName")
         self.system_streams = dict(conf.get("_systemStreams", {}))
         self._stream_inputs = {}
@@ -295,13 +313,29 @@ class Component:
             self._consumed_counts[name] = publication.count
         if name in self._stream_inputs:
             self.frame_id = publication.frame_id
+            if block:
+                self._count_input(name, consumed, publication.count)
         return publication.payload
+
+    def _count_input(self, name: str, consumed: int | None, count: int) -> None:
+        counts = self._input_counts.get(name)
+        if counts is None:
+            counts = self._input_counts[name] = {"frames": 0, "skipped": 0, "last": 0.0}
+        counts["frames"] += 1
+        counts["last"] = time.monotonic()
+        if consumed is None or name not in self._resumed:
+            # First read since start(): frames published while paused were
+            # not skipped.
+            self._resumed.add(name)
+        else:
+            counts["skipped"] += max(0, int(count) - int(consumed) - 1)
 
     def _read_after(self, stream, name: str, consumed: int, timeout: float | None, out):
         # Level-triggered on the last consumed count, so a write published
         # between two calls is never folded into the wait baseline. The wait
         # is sliced so close() can end it.
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        in_worker = threading.get_ident() in self._worker_locks
         while True:
             if not self.alive:
                 raise ComponentClosedError(
@@ -312,8 +346,20 @@ class Component:
             else:
                 wait = min(STREAM_WAIT_SLICE, max(0.0, deadline - time.monotonic()))
             try:
-                return stream.read_after_publication(consumed, timeout=wait, out=out)
+                publication = stream.read_after_publication(consumed, timeout=wait, out=out)
+                # A frame from before stop() is still processed (it may be the
+                # flat that was just sent to a corrector), a later one is not.
+                # Counts, not times: a frame can share a clock tick with stop().
+                if (
+                    self.running
+                    or not in_worker
+                    or publication.count <= self._counts_at_stop.get(name, 0)
+                ):
+                    return publication
+                raise ComponentStoppedError(name)
             except TimeoutError:
+                if in_worker and not self.running:
+                    raise ComponentStoppedError(name) from None
                 if deadline is not None and time.monotonic() >= deadline:
                     raise
 
@@ -332,6 +378,65 @@ class Component:
         if stream is None:
             stream = self._stream_object(name)
         stream.write(arr, frame_id=self.frame_id)
+
+    def _record_worker_failure(self, function_name: str, exc: Exception) -> int:
+        """Note that a worker function raised; return how often in a row it has."""
+
+        previous = self._failing_workers.get(function_name)
+        count = 1 if previous is None else previous["count"] + 1
+        # Replaced as a whole, so health_status() never sees half an update.
+        self._failing_workers[function_name] = {
+            "count": count,
+            "since": time.time() if previous is None else previous["since"],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        return count
+
+    def health_status(self) -> dict:
+        """Report whether the component runs and which worker functions fail.
+
+        ``failing`` maps the name of each worker function whose last call
+        raised to the number of failures in a row (``count``), the time of the
+        first of them (``since``) and the last ``error``. The manager turns
+        this into the component's state. ``counters`` is :meth:`counters`.
+        """
+
+        return {
+            "running": bool(self.running),
+            "failing": dict(self._failing_workers),
+            "counters": self.counters(),
+        }
+
+    def counters(self) -> dict:
+        """Return how much the component has processed since it was constructed.
+
+        ``workers`` has one entry per worker function: ``calls`` that
+        succeeded, ``failures``, and ``last_call_age``. ``inputs`` has one per
+        input stream it consumes: ``frames`` read, ``skipped`` (published but
+        replaced before the component read them; not counted while it is
+        stopped), and ``last_frame_age``. Ages are in seconds, ``None`` before
+        the first call.
+        """
+
+        now = time.monotonic()
+        return {
+            "workers": {
+                name: {
+                    "calls": entry["calls"],
+                    "failures": entry["failures"],
+                    "last_call_age": now - entry["last"] if entry["calls"] else None,
+                }
+                for name, entry in dict(self._worker_counts).items()
+            },
+            "inputs": {
+                name: {
+                    "frames": entry["frames"],
+                    "skipped": entry["skipped"],
+                    "last_frame_age": now - entry["last"],
+                }
+                for name, entry in dict(self._input_counts).items()
+            },
+        }
 
     @classmethod
     def describe(cls):
@@ -460,6 +565,8 @@ class Component:
         if getattr(self, "_closed", False):
             raise RuntimeError(f"{self.__class__.__name__} is closed and cannot be restarted")
         try:
+            if not self.running:
+                self._resumed.clear()
             self.running = True
             self._start_workers()
             component_logger.info("Started component")
@@ -467,6 +574,45 @@ class Component:
             component_logger.exception("Failed to start component")
             raise
         return
+
+    def _worker_call(self, function_name: str):
+        """Return the function a worker thread calls in a loop.
+
+        It runs ``function_name`` while the component is running, holding a
+        lock that lets :meth:`stop` wait for the call to end. The calling
+        thread is registered as a worker of this component. The function
+        returns False if stop() ended the call, which says nothing about
+        whether the worker works.
+        """
+
+        function = getattr(self, function_name, None)
+        lock = self._worker_locks.setdefault(threading.get_ident(), threading.Lock())
+
+        def call():
+            with lock:
+                if not self.running:
+                    return False
+                try:
+                    function()
+                except ComponentStoppedError:
+                    return False
+                return True
+
+        return call
+
+    def _wait_for_workers(self, timeout: float) -> None:
+        """Wait until no worker function is running, except the caller's own."""
+
+        deadline = time.monotonic() + timeout
+        for thread_id, lock in list(self._worker_locks.items()):
+            if thread_id == threading.get_ident():
+                continue
+            if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                self.logger.warning(
+                    "A worker function is still busy %.3g s after stop()", float(timeout)
+                )
+                return
+            lock.release()
 
     def _start_workers(self) -> None:
         """Start one worker thread per entry in ``functions``, once."""
@@ -494,10 +640,25 @@ class Component:
 
         The worker threads stay alive and :meth:`start` resumes them. Use
         :meth:`close` to end them and release the component's streams.
+
+        Frames published after this call are not processed. It returns once
+        the worker functions have finished their current frame, so nothing is
+        written afterwards; one that is still busy after
+        ``DEFAULT_STOP_TIMEOUT`` seconds (a camera waiting for a frame) is
+        logged and left to finish.
         """
         component_logger = getattr(self, "logger", logger)
         try:
+            if not getattr(self, "_closed", False):
+                self._counts_at_stop = {
+                    name: getattr(stream, "count", 0)
+                    for registry in (self._stream_outputs, self._stream_inputs)
+                    for name, stream in list(registry.items())
+                }
             self.running = False
+            # close() has its own wait.
+            if not getattr(self, "_closed", False):
+                self._wait_for_workers(DEFAULT_STOP_TIMEOUT)
             component_logger.info("Stopped component")
         except Exception:
             component_logger.exception("Failed to stop component")

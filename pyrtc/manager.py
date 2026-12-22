@@ -7,13 +7,17 @@ import dataclasses
 from dataclasses import dataclass
 import inspect
 import os
+import re
+import signal
 import socket
+import sys
 import threading
 import time
 from pathlib import Path
 
 from pyrtc.config_runtime import stream_alias_map, sync_runtime_config
 from pyrtc.component_loading import (
+    canonical_pyrtc_module_name,
     import_symbol as _import_symbol,
     import_symbol_from_file as _import_symbol_from_file,
 )
@@ -24,27 +28,62 @@ from pyrtc.logging_utils import (
     configure_logging_from_args,
     get_logger,
 )
-from pyrtc.rpc import Listener, HardwareLauncher
+from pyrtc.rpc import DEFAULT_LAUNCH_TIMEOUT, Listener, HardwareLauncher
 from pyrtc.streams import reconcile_expected_output_shms
 from pyrtc.utils import set_from_config, set_affinity_and_priority
 
 logger = get_logger(__name__)
 
 
+# A worker function that keeps failing logs its traceback once, then a line
+# this often (seconds).
+WORKER_FAILURE_LOG_INTERVAL = 10.0
+
+
 def work(obj, function_name, affinity):
-    """Run one component worker function in a loop until the component closes."""
+    """Run one component worker function in a loop until the component closes.
+
+    A call that raises is retried; the component's ``health_status()`` reports
+    it until a call succeeds.
+    """
     set_affinity_and_priority(function_name, affinity, getattr(obj, "realtime_priority", 0))
-    work_function = getattr(obj, function_name, None)
+    work_function = obj._worker_call(function_name)
+    counts = obj._worker_counts.setdefault(function_name, {"calls": 0, "failures": 0, "last": 0.0})
+    failing = False
+    last_logged = 0.0
     while obj.alive:
         if obj.running:
             try:
-                work_function()
-            except Exception:
+                if not work_function():
+                    continue
+                counts["calls"] += 1
+                counts["last"] = time.monotonic()
+                if failing:
+                    failing = False
+                    obj._failing_workers.pop(function_name, None)
+                    getattr(obj, "logger", logger).info(
+                        "Worker function '%s' works again", function_name
+                    )
+            except Exception as exc:
                 if not obj.alive:
                     # close() interrupted the call (e.g. a blocking read).
                     break
                 component_logger = getattr(obj, "logger", logger)
-                component_logger.exception("Worker function '%s' crashed", function_name)
+                counts["failures"] += 1
+                count = obj._record_worker_failure(function_name, exc)
+                now = time.monotonic()
+                if not failing:
+                    component_logger.exception("Worker function '%s' failed", function_name)
+                    last_logged = now
+                elif now - last_logged >= WORKER_FAILURE_LOG_INTERVAL:
+                    component_logger.error(
+                        "Worker function '%s' failed %d times in a row: %s",
+                        function_name,
+                        count,
+                        exc,
+                    )
+                    last_logged = now
+                failing = True
                 time.sleep(0.05)
         else:
             time.sleep(1e-3)
@@ -61,7 +100,15 @@ def build_component_runtime_config(system_conf: dict, section_name: str) -> dict
     return conf
 
 
-def launch_component(component, conf_key, start=True):
+def launch_component(component=None, conf_key=None, start=True):
+    """Run one component in this process, controlled over RPC (hard RTC).
+
+    Reads the config file and port from the command line. Without arguments,
+    ``--section`` names the config section to run and the config gives its
+    class; the manager starts its hard-RTC children this way. A script for one
+    class can pass the class and its section instead.
+    """
+
     from pyrtc.config_schema import read_system_config
 
     # Create argument parser
@@ -70,13 +117,20 @@ def launch_component(component, conf_key, start=True):
     # Add command-line argument for the config file
     parser.add_argument("-c", "--config", required=True, help="Path to the config file")
     parser.add_argument("-p", "--port", required=True, help="Port for communication")
+    if conf_key is None:
+        parser.add_argument("-s", "--section", required=True, help="Config section to run")
     add_logging_cli_args(parser)
 
     # Parse command-line arguments
     args = parser.parse_args()
+    conf_key = conf_key or args.section
     configure_logging_from_args(args, app_name=f"pyrtc-{conf_key}", component_name=conf_key)
 
     system_conf = read_system_config(args.config)
+    if component is None:
+        if conf_key not in system_conf:
+            parser.error(f"{args.config} has no section '{conf_key}'")
+        component = RTCManager(system_conf)._resolve_component_class(conf_key)
     conf = build_component_runtime_config(system_conf, conf_key)
 
     set_affinity_and_priority(
@@ -86,6 +140,10 @@ def launch_component(component, conf_key, start=True):
     )
 
     obj = None
+    if threading.current_thread() is threading.main_thread():
+        # The launcher terminates a child that stopped answering; exit through
+        # the ``finally`` below so the device is still released.
+        signal.signal(signal.SIGTERM, lambda *_args: sys.exit(128 + signal.SIGTERM))
     try:
         obj = component(conf=conf)
         if start:
@@ -102,6 +160,13 @@ def launch_component(component, conf_key, start=True):
         close = getattr(obj, "close", None)
         if callable(close):
             close()
+
+
+def launch_section():
+    """Entry point of a hard-RTC child process (``pyrtc-component``)."""
+
+    # The launcher starts the component once it is connected.
+    launch_component(start=False)
 
 
 DEFAULT_COMPONENT_ORDER = ("modulator", "wfc", "wfs", "slopes", "loop", "psf", "telemetry")
@@ -157,6 +222,7 @@ class ComponentRuntimeStatus:
     log_file: str | None = None
     desired_running: bool = False
     safety: dict | None = None
+    counters: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -179,6 +245,7 @@ class ComponentRuntimeStatus:
             "log_file": self.log_file,
             "desired_running": self.desired_running,
             "safety": self.safety,
+            "counters": self.counters,
         }
 
 
@@ -202,6 +269,7 @@ class BaseComponentRuntime:
         self.heartbeat_timeout = float(heartbeat_timeout)
         self.log_file = None
         self.desired_running = False
+        self.counters = None
 
     @property
     def component_class_path(self) -> str:
@@ -229,6 +297,17 @@ class BaseComponentRuntime:
         self.error = str(message)
         self.last_error = str(message)
         self.last_failure_time = now
+
+    def _record_failing_workers(self, failing: dict) -> None:
+        """Mark the component degraded, or failed after ``heartbeat_timeout``."""
+
+        message = "; ".join(
+            f"{name} failed {entry['count']} times in a row: {entry['error']}"
+            for name, entry in failing.items()
+        )
+        since = min(entry["since"] for entry in failing.values())
+        too_long = time.time() - since >= self.heartbeat_timeout
+        self._record_problem(message, state="failed" if too_long else "degraded")
 
     def _set_stopped(self) -> None:
         self.state = "stopped"
@@ -283,6 +362,7 @@ class BaseComponentRuntime:
             log_file=self.log_file,
             desired_running=self.desired_running,
             safety=self._safety_status(),
+            counters=self.counters,
         ).to_dict()
 
     def _safety_status(self) -> dict | None:
@@ -381,9 +461,33 @@ class SoftComponentRuntime(BaseComponentRuntime):
             raise
         self._set_stopped()
 
+    def restart(self, *, reason: str | None = None, rebuild: bool = False) -> None:
+        """Stop and start the component.
+
+        A component that has failed or was closed is constructed again, since
+        resuming the same object would not help it (a lost camera has to be
+        reopened). So is any other with ``rebuild``.
+        """
+
+        alive = bool(getattr(self.component, "alive", True))
+        if not (rebuild or self.state == "failed" or not alive):
+            super().restart(reason=reason)
+            return
+        self.restart_count += 1
+        if reason:
+            self.last_error = str(reason)
+        try:
+            self.close()
+        except Exception:
+            logger.warning(
+                "Failed to close %s before rebuilding it", self.section_name, exc_info=True
+            )
+            self.state = "stopped"
+        self.start()
+
     def refresh_health(self) -> str:
         if self.component is None:
-            if self.desired_running:
+            if self.desired_running and self.state != "failed":
                 self._record_problem("component not initialized", state="failed")
             return self.state
 
@@ -395,7 +499,13 @@ class SoftComponentRuntime(BaseComponentRuntime):
         if self.desired_running and not running:
             self._record_problem("component reported running=False", state="degraded")
             return self.state
-        if running:
+        health_status = getattr(self.component, "health_status", None)
+        health = health_status() if callable(health_status) else {}
+        self.counters = health.get("counters")
+        failing = health.get("failing") if running else None
+        if failing:
+            self._record_failing_workers(failing)
+        elif running:
             self._record_success()
         return self.state
 
@@ -409,6 +519,8 @@ class HardComponentRuntime(BaseComponentRuntime):
         launcher = getattr(self, "launcher", None)
         if launcher is None or self.state not in {"running", "degraded"}:
             return None
+        if getattr(launcher, "busy", False):
+            return None  # a long call is running; do not queue behind it
         try:
             result = launcher.run("safety_status", timeout=1.0)
         except Exception as exc:
@@ -426,9 +538,11 @@ class HardComponentRuntime(BaseComponentRuntime):
         restart_policy="never",
         heartbeat_timeout=5.0,
         rpc_timeout=0.25,
+        launch_timeout=DEFAULT_LAUNCH_TIMEOUT,
         log_dir: str | None = None,
         log_file: str | None = None,
         launcher_cls=HardwareLauncher,
+        run_script=True,
     ) -> None:
         super().__init__(
             section_name=section_name,
@@ -438,13 +552,17 @@ class HardComponentRuntime(BaseComponentRuntime):
             heartbeat_timeout=heartbeat_timeout,
         )
         self.script_path = script_path
+        # False: run the section's class from the config, not the script.
+        self.run_script = bool(run_script)
         self.config_path = config_path
         self.port = port
         self.rpc_timeout = float(rpc_timeout)
+        self.launch_timeout = float(launch_timeout)
         self.log_dir = log_dir
         self.configured_log_file = log_file
         self.launcher_cls = launcher_cls
         self.launcher = None
+        self._unresponsive_since = None
 
     def start(self) -> None:
         if self.state == "running":
@@ -456,11 +574,17 @@ class HardComponentRuntime(BaseComponentRuntime):
                 self.launcher = self.launcher_cls(
                     self.script_path, self.config_path, self.port, timeout=self.rpc_timeout
                 )
+                self.launcher.launch_timeout = self.launch_timeout
+                if not self.run_script:
+                    self.launcher.section = self.section_name
                 _apply_runtime_logging_environment(
                     log_dir=self.log_dir, log_file=self.configured_log_file
                 )
                 self.launcher.launch()
-            self.launcher.run("start")
+            # Starting may open a device, so it gets the launch timeout.
+            if self.launcher.run("start", timeout=self.launch_timeout) == -1:
+                error = getattr(self.launcher, "last_error", None)
+                raise RuntimeError(f"{self.section_name}: start failed in the child: {error}")
             self.pid = _launcher_pid(self.launcher)
             self.log_file = _resolve_hard_runtime_log_file(
                 self.section_name,
@@ -471,7 +595,20 @@ class HardComponentRuntime(BaseComponentRuntime):
             self._set_running()
         except Exception as exc:
             self._record_problem(str(exc), state="failed")
+            self._discard_launcher()
             raise
+
+    def _discard_launcher(self) -> None:
+        """Drop the launcher and end its child process, if any is left."""
+
+        launcher, self.launcher = self.launcher, None
+        if launcher is not None and hasattr(launcher, "close"):
+            try:
+                launcher.close(force=True)
+            except Exception:
+                logger.warning(
+                    "Failed to end the child process of %s", self.section_name, exc_info=True
+                )
 
     def build(self) -> None:
         self._set_built()
@@ -495,24 +632,16 @@ class HardComponentRuntime(BaseComponentRuntime):
         self._set_built()
 
     def close(self) -> None:
-        """Shut the child process down; kill it if the RPC shutdown fails.
+        """Shut the child process down.
 
-        Stopping a hard-RTC component already ends its process (the child
-        closes its component before exiting), so this is :meth:`stop` plus a
-        forced cleanup when the child does not answer.
+        Stopping a hard-RTC component already ends its process: the child
+        closes its component and exits, and the launcher terminates it if it
+        does not answer.
         """
-        launcher = self.launcher
         try:
             self.stop()
         except Exception:
-            self.launcher = None
-            if launcher is not None and hasattr(launcher, "close"):
-                try:
-                    launcher.close(force=True)
-                except Exception:
-                    logger.debug(
-                        "Failed to force-close launcher for %s", self.section_name, exc_info=True
-                    )
+            self._discard_launcher()
             raise
         finally:
             self.desired_running = False
@@ -525,7 +654,7 @@ class HardComponentRuntime(BaseComponentRuntime):
             return self.state
 
         if self.launcher is None:
-            if self.desired_running:
+            if self.state != "failed":  # keep the error of a failed start
                 self._record_problem("launcher not initialized", state="failed")
             return self.state
 
@@ -534,7 +663,17 @@ class HardComponentRuntime(BaseComponentRuntime):
             health = self.launcher.health_check(timeout=self.rpc_timeout)
             last_contact = health.get("last_contact_time")
             state = health.get("state", self.state)
-            if state == "running":
+            failing = health.get("failing")
+            self.counters = health.get("counters", self.counters)
+            if not health.get("unresponsive"):
+                self._unresponsive_since = None
+            elif self._unresponsive_since is None:
+                self._unresponsive_since = time.time()
+            elif time.time() - self._unresponsive_since >= self.heartbeat_timeout:
+                state = "failed"
+            if failing:
+                self._record_failing_workers(failing)
+            elif state == "running":
                 self._record_success(timestamp=last_contact)
             else:
                 self._record_problem(health.get("error", "health check failed"), state=state)
@@ -566,15 +705,7 @@ class HardComponentRuntime(BaseComponentRuntime):
         self.restart_count += 1
         if reason:
             self.last_error = str(reason)
-        launcher = self.launcher
-        self.launcher = None
-        if launcher is not None and hasattr(launcher, "close"):
-            try:
-                launcher.close(force=True)
-            except Exception:
-                logger.debug(
-                    "Failed to close dead launcher for %s", self.section_name, exc_info=True
-                )
+        self._discard_launcher()
         self.start()
 
 
@@ -714,6 +845,14 @@ class RTCManager:
         return self.config
 
     def build(self) -> dict:
+        """Construct the soft-RTC components, without starting them.
+
+        A hard-RTC component creates its streams in a child process, which
+        :meth:`start` launches. Soft-RTC components that come after one in the
+        start order may read those streams, so :meth:`start` constructs them
+        too, each in its turn.
+        """
+
         with self._lock:
             if not self.validated:
                 self.validate()
@@ -726,8 +865,13 @@ class RTCManager:
                     log_dir=self._manager_log_dir(),
                     log_file=self._manager_log_file(),
                 )
+                after_hard = False
                 for section_name in self._component_start_order():
                     runtime = self.runtimes[section_name]
+                    if runtime.mode == "hard-rtc":
+                        after_hard = True
+                    elif after_hard:
+                        continue
                     resource_section = getattr(runtime, "resource_section", None)
                     if resource_section is not None:
                         provider = self.get_component(resource_section)
@@ -810,6 +954,25 @@ class RTCManager:
         if source_file is None:
             raise ValueError(f"Unable to determine script path for section '{section_name}'")
         return source_file
+
+    def _runs_own_script(self, section_name: str) -> bool:
+        """Whether ``manager.component_files`` names a script to run as the child.
+
+        That is a file outside pyrtc with a ``__main__`` block of its own. For
+        anything else the child constructs the section's class itself.
+        """
+
+        script = self.config.get("manager", {}).get("component_files", {}).get(section_name)
+        if script is None:
+            return False
+        path = Path(script).expanduser().resolve()
+        if canonical_pyrtc_module_name(path) is not None:
+            return False
+        try:
+            source = path.read_text(encoding="utf-8")
+        except OSError:
+            return True  # let the child report it
+        return re.search(r"^if __name__\s*==", source, re.MULTILINE) is not None
 
     def _resolve_component_mode(self, section_name: str) -> str:
         manager_conf = self.config.get("manager", {})
@@ -898,6 +1061,10 @@ class RTCManager:
         manager_conf = self.config.get("manager", {})
         return float(manager_conf.get("rpc_timeout", 0.25))
 
+    def _resolve_launch_timeout(self) -> float:
+        manager_conf = self.config.get("manager", {})
+        return float(manager_conf.get("launch_timeout", DEFAULT_LAUNCH_TIMEOUT))
+
     def _manager_log_dir(self) -> str | None:
         value = self.config.get("manager", {}).get("log_dir")
         return None if value is None else str(value)
@@ -952,9 +1119,11 @@ class RTCManager:
                     restart_policy=restart_policy,
                     heartbeat_timeout=heartbeat_timeout,
                     rpc_timeout=rpc_timeout,
+                    launch_timeout=self._resolve_launch_timeout(),
                     log_dir=manager_log_dir,
                     log_file=manager_log_file,
                     launcher_cls=self.launcher_cls,
+                    run_script=self._runs_own_script(section_name),
                 )
             self.runtimes[section_name] = runtime
 
@@ -990,6 +1159,25 @@ class RTCManager:
                     continue
                 self._refresh_health_locked(supervise=True)
 
+    def _restart_runtime(self, runtime, *, reason: str | None) -> None:
+        """Restart one component, and rebuild those that hold on to it.
+
+        Components that name this one as their ``resource`` were given the
+        object; when a restart replaces it, they need the new one.
+        """
+
+        previous = getattr(runtime, "component", None)
+        runtime.restart(reason=reason)
+        component = getattr(runtime, "component", None)
+        if component is previous:
+            return
+        for user in self.runtimes.values():
+            if getattr(user, "resource_section", None) != runtime.section_name:
+                continue
+            user.shared_resource = component
+            if user.desired_running:
+                user.restart(reason=f"{runtime.section_name} was rebuilt", rebuild=True)
+
     def _maybe_restart_runtime(self, runtime) -> None:
         if not runtime.desired_running:
             return
@@ -1000,7 +1188,7 @@ class RTCManager:
         if runtime.restart_policy == "always" and runtime.state not in {"failed", "stopped"}:
             return
         try:
-            runtime.restart(reason=runtime.error)
+            self._restart_runtime(runtime, reason=runtime.error)
         except Exception as exc:
             runtime._record_problem(f"restart failed: {exc}", state="failed")
 
@@ -1227,7 +1415,7 @@ class RTCManager:
     def restart_component(self, section_name: str) -> None:
         with self._lock:
             runtime = self.runtimes[section_name]
-            runtime.restart(reason="manual restart")
+            self._restart_runtime(runtime, reason="manual restart")
             self._refresh_health_locked(supervise=False)
 
     def _status_payload(self) -> dict:

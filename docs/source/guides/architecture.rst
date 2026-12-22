@@ -64,7 +64,25 @@ This is useful when you need:
 - reduced coupling between control logic and hardware code
 - operational patterns that avoid keeping everything in one interpreter
 
+The two modes can be mixed with ``manager.component_modes`` (for example ``{wfc: hard-rtc}``). ``manager.build()`` then constructs only the soft-RTC components that come before the first hard-RTC one in the start order; ``manager.start()`` launches or constructs the rest in order, because they may need streams that a child process creates.
+
 The tradeoff is additional orchestration complexity and a higher burden on deployment discipline.
+
+In this mode ``manager.get_component(name)`` returns a ``HardwareLauncher`` that forwards requests to the child process:
+
+.. code-block:: python
+
+   loop = manager.get_component("loop")
+   loop.set_property("gain", 0.3)
+   loop.run("compute_im", timeout=120.0)
+
+Any component class can run this way: the child process constructs the section's class from the config, so an adapter needs no code of its own for it. ``manager.component_files`` may name a script of yours to run instead; it needs a ``__main__`` block, usually one line, ``launch_component(MyWFS, "wfs")``. To run one component by hand, for example under a debugger, use ``pyrtc-component -s wfs -c config.yaml -p 5601``.
+
+Each request is bounded by ``manager.rpc_timeout`` (0.25 s by default), so give calls that take longer their own ``timeout``. The child handles one request at a time: a call that timed out keeps running there, and further requests time out until it ends. Arguments and results travel as JSON; NumPy arrays become lists, and setting an array property restores its dtype.
+
+Starting a component waits for its child process, up to ``manager.launch_timeout`` (120 s), and raises if the child exits first. Stopping it waits until the child has closed its component and exited; a child that does not answer is terminated, then killed. A port set under ``manager.ports`` must be free: the child does not move to another one.
+
+A failed request returns ``-1``, logs a warning and sets ``last_error``. In scripts, ``loop.raise_errors = True`` makes it raise ``pyrtc.rpc.RpcError`` instead.
 
 Component Lifecycle
 -------------------
@@ -72,7 +90,7 @@ Component Lifecycle
 A component moves through three states:
 
 - **Constructed**: ``__init__`` opens its streams. It starts no threads, so a constructor that raises (a missing stream, a bad calibration file) leaves nothing running. The built-in ``SlopesProcess``, ``Loop`` and ``WavefrontCorrector`` end ``__init__`` with ``warmup()``, which runs their per-frame numba kernels (and the GPU slopes path) once on scratch arrays, without writing any stream. Without it, the first frame after ``start()`` waited 0.15 s (warm numba cache) to 0.7 s (cold) while the kernels compiled, hundreds of frames at kHz rates. Construction takes that time instead.
-- **Running / stopped**: the first ``start()`` starts one worker thread per entry in ``functions``; after that ``start()`` and ``stop()`` only flip ``running``. ``stop()`` is a pause: the worker threads and stream handles stay alive, so ``start()`` resumes immediately.
+- **Running / stopped**: the first ``start()`` starts one worker thread per entry in ``functions``; after that ``start()`` and ``stop()`` only flip ``running``. ``stop()`` returns when the workers have finished their current frame (within about 0.1 s for a worker waiting for input, and at most 1 s), and frames published later are not processed: after ``loop.stop(); loop.flatten()`` the corrector stays flat. ``stop()`` is a pause: the worker threads and stream handles stay alive, so ``start()`` resumes immediately.
 - **Closed**: ``close()`` stops the component, clears ``alive`` so every worker leaves its loop, joins the workers (with a timeout), and closes every registered stream handle. It is idempotent and final: a closed component cannot be started again. A worker blocked in ``read_stream`` notices within ``pyrtc.component.STREAM_WAIT_SLICE`` (0.1 s); the streams themselves are not unlinked, so viewers keep the last frames.
 
 ``RTCManager`` follows the same split. ``manager.stop()`` pauses soft-RTC components (and, as before, shuts down hard-RTC child processes). ``manager.close()`` stops everything, closes every soft-RTC component and shared resource, and shuts down the hard-RTC children; afterwards ``build()`` or ``start()`` constructs fresh components from the config. The manager is a context manager:
@@ -84,6 +102,29 @@ A component moves through three states:
        ...
 
 Long-lived processes (the manager GUI, notebooks, benchmarks, test suites) must close a manager they are done with. Worker threads keep a reference to their started component, so garbage collection alone never ends them, and on Windows an open handle keeps a shared-memory name alive, which blocks rebuilding that stream with a new shape.
+
+Component Health
+----------------
+
+``manager.status()`` gives each component a state:
+
+- ``running``: the last call of every worker function succeeded.
+- ``degraded``: a worker function raises (it is retried), a hard-RTC child does not answer, or the component was stopped behind the manager's back.
+- ``failed``: a child process has exited, or a worker function has failed, or a child has not answered, for ``manager.heartbeat_timeout`` seconds (5 by default).
+
+``error`` names the failing function and its exception. The log gets the traceback once, then a line every 10 s.
+
+``counters`` shows where a pipeline loses time or frames:
+
+.. code-block:: python
+
+   loop = manager.status()["components"]["loop"]["counters"]
+   loop["inputs"]["signal"]   # {'frames': 51234, 'skipped': 12, 'last_frame_age': 0.0008}
+   loop["workers"]            # calls, failures and last_call_age per worker function
+
+``skipped`` counts frames that were replaced by a newer one before the component read them, so it is not zero in a component that is slower than its input. Counters start at zero when the component is constructed.
+
+With ``manager.restart_policy: on-failure`` (or ``component_restart_policies`` per component) the manager restarts a failed component. It closes the component and constructs it again from the config, so changes made at run time are lost. Components that use it as their ``resource`` are rebuilt with it.
 
 Shared Memory
 -------------

@@ -64,10 +64,9 @@ def _infer_mode(explicit_mode: str | None, resolved_config: dict | None) -> str:
         return str(explicit_mode).upper()
 
     metadata = (resolved_config or {}).get("metadata", {})
-    for key in ("ao_mode", "ao_mode"):
-        value = metadata.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip().upper()
+    value = metadata.get("ao_mode")
+    if isinstance(value, str) and value.strip():
+        return value.strip().upper()
     return "SCAO"
 
 
@@ -126,13 +125,18 @@ def _estimate_framerate(timestamps) -> float | None:
     return float(1.0 / np.median(diffs))
 
 
-def _build_time(aotpy, uid: str, timestamps) -> Any:
-    values = np.asarray(timestamps, dtype=np.float64)
-    finite = values[np.isfinite(values)]
+def _build_time(aotpy, uid: str, entry: dict) -> Any:
+    values = np.asarray(entry["timestamps"], dtype=np.float64)
+    finite = np.isfinite(values)
+    # The WFS exposure each frame came from, so that streams captured together
+    # can be matched. All zero when the writers do not set frame ids.
+    frame_numbers = np.asarray(entry.get("frame_ids", ()))
+    if frame_numbers.shape != values.shape or not frame_numbers.any():
+        frame_numbers = np.arange(values.size)
     return aotpy.Time(
         uid=uid,
-        timestamps=finite.tolist(),
-        frame_numbers=list(range(int(finite.size))),
+        timestamps=values[finite].tolist(),
+        frame_numbers=frame_numbers[finite].tolist(),
     )
 
 
@@ -160,6 +164,7 @@ def _classify_streams(manifest: dict) -> dict[str, Any]:
         "unmapped": [],
     }
 
+    # Names compare without underscores: pyrtc 1.x sessions have "wfsRaw".
     exact_rank = {
         "wfs": {"wfs": 0, "wfsraw": 1},
         "signal": {"signal": 0, "signal2d": 1},
@@ -167,12 +172,12 @@ def _classify_streams(manifest: dict) -> dict[str, Any]:
     }
 
     def _rank(role_name: str, record: dict) -> int:
-        name = str(record.get("name", "")).strip().lower()
+        name = str(record.get("name", "")).strip().lower().replace("_", "")
         return exact_rank.get(role_name, {}).get(name, 99)
 
     for record in manifest.get("streams", []):
         tags = _stream_tags(record)
-        name = str(record.get("name", "")).strip().lower()
+        name = str(record.get("name", "")).strip().lower().replace("_", "")
 
         if {"psf", "science", "camera", "scicam"} & tags or name.startswith("psf"):
             roles["science"].append(record["name"])
@@ -233,8 +238,7 @@ def _image_metadata(aotpy, stream_name: str, entry: dict, record: dict) -> list:
 def _build_image(
     aotpy, *, stream_name: str, entry: dict, record: dict, image_name: str, unit: str | None = None
 ):
-    timestamps = np.asarray(entry["timestamps"], dtype=np.float64)
-    time = _build_time(aotpy, f"{_slug(stream_name).upper()}_TIME", timestamps)
+    time = _build_time(aotpy, f"{_slug(stream_name).upper()}_TIME", entry)
     return aotpy.Image(
         image_name,
         np.asarray(entry["frames"]),
@@ -317,9 +321,7 @@ def _build_wfs(
             measurements = aotpy.Image(
                 "PYRTC_SIGNAL_MEASUREMENTS",
                 measurements_data,
-                time=_build_time(
-                    aotpy, f"{uid_prefix}_MEASUREMENTS_TIME", signal_entry["timestamps"]
-                ),
+                time=_build_time(aotpy, f"{uid_prefix}_MEASUREMENTS_TIME", signal_entry),
                 metadata=_image_metadata(
                     aotpy, signal_entry["metadata"]["name"], signal_entry, signal_record
                 ),
@@ -335,9 +337,7 @@ def _build_wfs(
             measurements = aotpy.Image(
                 "PYRTC_SIGNAL_MEASUREMENTS",
                 flattened[:, np.newaxis, :],
-                time=_build_time(
-                    aotpy, f"{uid_prefix}_MEASUREMENTS_TIME", signal_entry["timestamps"]
-                ),
+                time=_build_time(aotpy, f"{uid_prefix}_MEASUREMENTS_TIME", signal_entry),
                 metadata=_image_metadata(
                     aotpy, signal_entry["metadata"]["name"], signal_entry, signal_record
                 ),
@@ -398,7 +398,7 @@ def _build_wfc(
     commands = aotpy.Image(
         "PYRTC_WFC_COMMANDS",
         flattened,
-        time=_build_time(aotpy, f"{uid_prefix}_COMMAND_TIME", wfc_entry["timestamps"]),
+        time=_build_time(aotpy, f"{uid_prefix}_COMMAND_TIME", wfc_entry),
         metadata=_image_metadata(aotpy, wfc_entry["metadata"]["name"], wfc_entry, record)
         + [_metadatum(aotpy, "PRTCNMOD", wfc_conf.get("num_modes"))],
     )
@@ -531,17 +531,15 @@ def telemetry_session_to_aotpy(
         system.wavefront_correctors.append(corrector)
 
     if wfs is not None and corrector is not None:
-        timestamps = (
-            wfc_entry["timestamps"] if wfc_entry is not None else signal_entry["timestamps"]
-        )
+        loop_entry = wfc_entry if wfc_entry is not None else signal_entry
         system.loops.append(
             aotpy.ControlLoop(
                 uid=f"{uid_prefix}_CONTROL_LOOP",
                 input_sensor=wfs,
                 commanded_corrector=corrector,
-                time=_build_time(aotpy, f"{uid_prefix}_LOOP_TIME", timestamps),
+                time=_build_time(aotpy, f"{uid_prefix}_LOOP_TIME", loop_entry),
                 commands=commands,
-                framerate=_estimate_framerate(timestamps),
+                framerate=_estimate_framerate(loop_entry["timestamps"]),
                 time_filter_num=_control_gain_image(aotpy, (resolved_config or {}).get("loop")),
             )
         )

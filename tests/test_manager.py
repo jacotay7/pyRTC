@@ -1,5 +1,8 @@
 import copy
+import logging
+import signal
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -7,10 +10,11 @@ import numpy as np
 import pytest
 import yaml
 
-from testsupport import private_synthetic_config, publishing_chain
+from testsupport import private_stream, private_synthetic_config, publishing_chain
 from pyrtc.calibration import save_calibration
-from pyrtc.manager import HardComponentRuntime, RTCManager
-from pyrtc.rpc import _socket_read_json, _socket_send_json
+from pyrtc.component import Component
+from pyrtc.manager import HardComponentRuntime, RTCManager, SoftComponentRuntime
+from pyrtc.rpc import _JsonReader, _socket_send_json
 from pyrtc.streams import (
     clear_shms,
     create_stream,
@@ -218,6 +222,29 @@ def test_manager_can_start_again_after_close(private_system):
         manager.close()
 
 
+def test_mixed_soft_and_hard_components_start_from_fresh_streams(private_system):
+    """Soft components can read streams that a hard component creates."""
+    config_path, names = private_system
+    config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    config["manager"]["component_modes"] = {"wfc": "hard-rtc"}
+    Path(config_path).write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with RTCManager.from_config_file(config_path) as manager:
+        manager.start()
+        process = manager.get_component("wfc").process
+        status = manager.status()
+        assert status["state"] == "running"
+        assert status["components"]["wfc"]["mode"] == "hard-rtc"
+        assert status["components"]["loop"]["mode"] == "soft-rtc"
+        # The child's DM output follows the loop in this process.
+        shape = open_stream(names["wfc_2d"], readonly=True)
+        try:
+            shape.read_after(shape.count + 5, timeout=10.0)
+        finally:
+            shape.close()
+    process.wait(10.0)
+
+
 def test_frame_ids_propagate_through_the_synthetic_chain(private_system):
     """Every registered input carries the WFS frame id down to the DM (#35)."""
     config_path, names = private_system
@@ -265,7 +292,173 @@ def test_status_reports_component_safety(private_system):
     assert loop_safety["watchdog_action"] == "hold"
     assert loop_safety["alerts"] == []
     assert "saturated_actuators" in components["wfc"]["safety"]
+    assert set(components["loop"]["counters"]) == {"workers", "inputs"}
     assert components["wfs"]["safety"] is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGTERM to handle")
+def test_terminated_hard_component_still_closes(private_system):
+    """SIGTERM ends a child through its ``close()``, so the device is released."""
+    config_path, _names = private_system
+    manager = RTCManager.from_config_file(config_path, mode="hard")
+    manager._build_runtimes()
+    runtime = manager.runtimes["wfc"]
+    runtime.start()
+    process = runtime.launcher.process
+    try:
+        assert runtime.launcher.get_property("flat") == [0.0] * 97
+        process.terminate()
+        assert process.wait(10.0) == 128 + signal.SIGTERM
+    finally:
+        runtime.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait(10.0)
+
+
+class _Flaky(Component):
+    """Fails on every frame while ``broken`` is set."""
+
+    broken = True
+    built = 0
+
+    def __init__(self, conf, resource=None):
+        super().__init__(conf)
+        type(self).built += 1
+        self.resource = resource
+
+    def expose(self):
+        if self.broken:
+            raise RuntimeError("camera lost")
+        time.sleep(0.001)
+
+
+def _wait_for(condition, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def _flaky_runtime(**kwargs):
+    component_class = type("Flaky", (_Flaky,), {})
+    return SoftComponentRuntime("wfs", component_class, {"functions": ["expose"]}, **kwargs)
+
+
+def test_failing_worker_shows_in_the_component_state():
+    runtime = _flaky_runtime(heartbeat_timeout=0.3)
+    runtime.start()
+    try:
+        _wait_for(lambda: runtime.refresh_health() == "degraded")
+        assert "expose failed" in runtime.error
+        assert runtime.status()["counters"]["workers"]["expose"]["failures"] >= 1
+        assert "camera lost" in runtime.error
+        _wait_for(lambda: runtime.refresh_health() == "failed")
+
+        runtime.component.broken = False
+        _wait_for(lambda: runtime.refresh_health() == "running")
+        assert runtime.error is None
+        assert "camera lost" in runtime.last_error
+    finally:
+        runtime.close()
+
+
+def test_stop_does_not_clear_a_worker_failure():
+    class _Reader(Component):
+        fail = True
+
+        def step(self):
+            if self.fail:
+                raise RuntimeError("camera unplugged")
+            self.read_stream("signal")
+
+    stream = private_stream("signal", (2,), np.float32)
+    stream.write(np.zeros(2, dtype=np.float32))
+    component = _Reader({"functions": ["step"]})
+    component.register_input_stream("signal", stream)
+    component.read_stream("signal")
+    try:
+        component.start()
+        _wait_for(lambda: component._failing_workers)
+        # The next call blocks on a stream nobody writes, until stop() ends it.
+        component.fail = False
+        time.sleep(0.2)
+        component.stop()
+        time.sleep(0.05)
+        assert "step" in component._failing_workers
+    finally:
+        component.close()
+
+
+def test_failing_worker_does_not_flood_the_log(caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("pyrtc"), "propagate", True)
+    runtime = _flaky_runtime()
+    runtime.start()
+    try:
+        failing = runtime.component._failing_workers
+        _wait_for(lambda: failing.get("expose", {"count": 0})["count"] >= 5)
+    finally:
+        runtime.close()
+    assert sum("'expose' failed" in message for message in caplog.messages) == 1
+
+
+def test_restart_rebuilds_a_failed_or_closed_component_only():
+    runtime = _flaky_runtime(heartbeat_timeout=0.0)
+    runtime.start()
+    first = runtime.component
+    try:
+        _wait_for(lambda: runtime.refresh_health() == "failed")
+        runtime.component_class.broken = False
+        runtime.restart(reason="test")
+        second = runtime.component
+        assert second is not first
+        assert runtime.refresh_health() == "running"
+
+        runtime.restart(reason="test")  # healthy: resumed, so it keeps its state
+        assert runtime.component is second
+
+        second.close()
+        assert runtime.refresh_health() == "failed"
+        runtime.restart(reason="test")
+        assert runtime.component is not second
+        assert runtime.refresh_health() == "running"
+    finally:
+        runtime.close()
+
+
+def test_rebuilt_provider_is_passed_on_to_its_users():
+    manager = RTCManager.from_config({})
+    provider = _flaky_runtime(heartbeat_timeout=0.0)
+    provider.start()
+    user = SoftComponentRuntime(
+        "psf", type("User", (_Flaky,), {"broken": False}), {}, shared_resource=provider.component
+    )
+    user.resource_section = "wfs"
+    user.start()
+    manager.runtimes = {"wfs": provider, "psf": user}
+    try:
+        _wait_for(lambda: provider.refresh_health() == "failed")
+        manager._restart_runtime(provider, reason="test")
+        assert user.component.resource is provider.component
+        assert user.refresh_health() == "running"
+    finally:
+        user.close()
+        provider.close()
+
+
+def test_unresponsive_child_fails_after_the_heartbeat_timeout():
+    class SilentLauncher:
+        def health_check(self, timeout=None):
+            return {"state": "degraded", "error": "timed out", "unresponsive": True}
+
+    runtime = HardComponentRuntime(
+        "wfs", _Flaky, "wfs.py", "config.yaml", 5601, heartbeat_timeout=0.1
+    )
+    runtime.launcher = SilentLauncher()
+    runtime.desired_running = True
+    assert runtime.refresh_health() == "degraded"
+    time.sleep(0.15)
+    assert runtime.refresh_health() == "failed"
 
 
 def test_hard_runtime_fetches_safety_over_rpc():
@@ -392,13 +585,13 @@ def test_socket_json_helpers_handle_back_to_back_messages():
         _socket_send_json(left, {"type": "get", "property": "gain"})
         _socket_send_json(left, {"status": "OK", "property": 1.25})
 
-        buffer = ""
-        first, buffer = _socket_read_json(right, buffer)
-        second, buffer = _socket_read_json(right, buffer)
+        reader = _JsonReader()
+        first = reader.read(right)
+        second = reader.read(right)
 
         assert first == {"type": "get", "property": "gain"}
         assert second == {"status": "OK", "property": 1.25}
-        assert buffer == ""
+        assert reader.buffer == b""
     finally:
         left.close()
         right.close()
@@ -588,6 +781,62 @@ def test_manager_uses_hard_runtime_with_launcher_integration(monkeypatch, privat
     assert any(entry[:2] == ("launch", str(REPO_ROOT / "pyrtc" / "loop.py")) for entry in calls)
     assert any(entry[:2] == ("run", "start") for entry in calls)
     assert any(entry[0] == "shutdown" for entry in calls)
+
+
+def test_hard_component_needs_no_main_block(private_system, tmp_path):
+    """The child builds the section's class: telemetry, or a class of the user's."""
+    config_path, _names = private_system
+    (tmp_path / "adapter_helper.py").write_text("GAIN = 4\n", encoding="utf-8")
+    adapter = tmp_path / "lab_dm.py"
+    adapter.write_text(
+        "from adapter_helper import GAIN\n"
+        "from pyrtc.component import Component\n"
+        "class First(Component):\n"
+        "    pass\n"
+        "class LabStage(Component):\n"
+        "    EXTRA_CONFIG_KEYS = ('speed',)\n"
+        "    def __init__(self, conf):\n"
+        "        super().__init__(conf)\n"
+        "        self.speed = conf['speed'] * GAIN\n",
+        encoding="utf-8",
+    )
+    config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    config["telemetry"] = {"data_dir": str(tmp_path / "data")}
+    config["stage"] = {"class_name": "LabStage", "class_file": str(adapter), "speed": 2}
+    config["manager"]["component_modes"] = {"telemetry": "hard-rtc", "stage": "hard-rtc"}
+    Path(config_path).write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(tmp_path))  # this process loads the class too
+        manager = RTCManager.from_config_file(config_path)
+        manager._build_runtimes()
+        processes = []
+        for section in ("telemetry", "stage"):
+            manager.runtimes[section].start()
+            processes.append(manager.get_component(section).process)
+    try:
+        for section in ("telemetry", "stage"):
+            assert manager.runtimes[section].refresh_health() == "running"
+        assert manager.get_component("telemetry").run("list_sessions") == []
+        assert manager.get_component("stage").get_property("speed") == 8
+    finally:
+        manager.close()
+    assert [process.poll() for process in processes] == [0, 0]
+
+
+def test_only_scripts_of_the_user_run_as_scripts(tmp_path):
+    script = tmp_path / "my_wfs.py"
+    script.write_text('if __name__ == "__main__":\n    pass\n', encoding="utf-8")
+    module = tmp_path / "my_wfc.py"
+    module.write_text("class MyWFC:\n    pass\n", encoding="utf-8")
+    import pyrtc.loop
+
+    files = {"wfs": str(script), "wfc": str(module), "loop": pyrtc.loop.__file__}
+    manager = RTCManager.from_config({"manager": {"component_files": files}})
+    assert manager._runs_own_script("wfs")
+    assert not manager._runs_own_script("wfc")
+    assert not manager._runs_own_script("loop")
+    assert not manager._runs_own_script("telemetry")
 
 
 def test_manager_requires_config_path_for_hard_mode_from_dict():

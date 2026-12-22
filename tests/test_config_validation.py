@@ -8,6 +8,7 @@ import yaml
 import logging
 
 from pyrtc.config_schema import (
+    _resolve_relative_path_fields,
     collect_config_warnings,
     read_system_config,
     validate_system_config,
@@ -128,6 +129,22 @@ def test_validate_system_config_rejects_invalid_component_class_name():
         validate_system_config(conf)
 
 
+def test_home_paths_are_not_resolved_against_the_config_file(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    resolved = _resolve_relative_path_fields(
+        {
+            "loop": {"im_file": "~/calib/im.npy", "name": "~loop"},
+            "manager": {"component_files": {"wfs": "~/lab/wfs.py"}},
+        },
+        base_dir=tmp_path / "configs",
+    )
+    assert Path(resolved["loop"]["im_file"]) == home / "calib" / "im.npy"
+    assert resolved["loop"]["name"] == "~loop"
+    assert Path(resolved["manager"]["component_files"]["wfs"]) == home / "lab" / "wfs.py"
+
+
 def test_validate_system_config_resolves_relative_file_paths_against_config_file():
     conf = read_system_config(SYNTHETIC_CONFIG_PATH, validate=False)
     conf["loop"]["im_file"] = "synthetic_identity_im.npy"
@@ -192,6 +209,7 @@ def test_validate_system_config_accepts_manager_supervision_fields(tmp_path):
         "health_check_interval": 0.5,
         "heartbeat_timeout": 3.0,
         "rpc_timeout": 0.2,
+        "launch_timeout": 30.0,
         "log_dir": str(tmp_path),
         "log_file": str(tmp_path / "manager.log"),
         "component_files": {"loop": "../../pyrtc/loop.py"},

@@ -11,12 +11,10 @@ not belong to a single subsystem.
 import importlib
 import yaml
 import sys
-import select
 import os
 import numpy as np
 from scipy.ndimage import median_filter, gaussian_filter
 import socket
-from datetime import datetime
 import time
 from typing import Any, Iterable, Mapping, Optional
 
@@ -24,28 +22,6 @@ from pyrtc.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
-
-NP_DATA_TYPES = [
-    np.int8,
-    np.int16,
-    np.int32,
-    np.int64,
-    np.uint8,
-    np.uint16,
-    np.uint32,
-    np.uint64,
-    np.float16,
-    np.float32,
-    np.float64,  # np.float128,  # np.float128 availability depends on the system
-    np.complex64,
-    np.complex128,  # np.complex256,       # np.complex256 availability depends on the system
-    np.bool_,
-    np.object_,
-    np.bytes_,
-    np.str_,
-    np.datetime64,
-    np.timedelta64,
-]
 
 
 class ConfigValidationError(ValueError):
@@ -189,12 +165,6 @@ def validate_component_config(conf: Any, mro_names: Iterable[str]) -> None:
         validate_wfc_config(conf)
 
 
-def precise_delay(microseconds):
-    target_time = time.perf_counter() + microseconds / 1_000_000
-    while np.float64(time.perf_counter()) < target_time:
-        pass
-
-
 # Function to measure execution time
 def measure_execution_time(f, args, num_iters=10):
     """Measure repeated execution-time statistics for a callable.
@@ -237,63 +207,6 @@ def measure_execution_time(f, args, num_iters=10):
     CI_99 = _percentile_from_sorted(sorted_times, 99.5)
 
     return median, iqr, CI_1, CI_99
-
-
-def change_directory(directory):
-    try:
-        os.chdir(directory)
-        logger.info("Successfully changed the current directory to %s", os.getcwd())
-    except FileNotFoundError:
-        logger.error("The directory '%s' does not exist", directory)
-    except PermissionError:
-        logger.error("Permission denied to access the directory '%s'", directory)
-    except Exception as e:
-        logger.exception("Unexpected error while changing directory: %s", e)
-    return
-
-
-def add_to_path(directory):
-    # Check if the directory exists
-    if not os.path.isdir(directory):
-        logger.error("The directory '%s' does not exist", directory)
-        return
-
-    # Add the directory to the PATH environment variable
-    current_path = os.environ.get("PATH", "")
-    if directory not in current_path:
-        new_path = f"{directory}:{current_path}"
-        os.environ["PATH"] = new_path
-        logger.info("Directory '%s' added to PATH", directory)
-    else:
-        logger.info("Directory '%s' is already in PATH", directory)
-
-    return
-
-
-def power_law_og(num_modes, k):
-    return 1 - (np.arange(num_modes) / num_modes) ** k
-
-
-def append_to_file(filename, data, dtype=np.float32):
-    """
-    Append a numpy array to a binary file on disk.
-
-    Parameters:
-    filename : str
-        The name of the file to which data will be appended.
-    data : numpy array
-        The numpy array to append to the file.
-    dtype : data-type, optional
-        The desired data-type for the array. Default is np.float32.
-    """
-    if os.path.exists(filename):
-        # If the file exists, append to it
-        with open(filename, "ab") as f:
-            data.tofile(f)
-    else:
-        # If the file does not exist, create it and write the initial data
-        with open(filename, "wb") as f:
-            data.tofile(f)
 
 
 def generate_circular_aperture_mask(N, R, ratio):
@@ -358,37 +271,6 @@ def load_data(filename, dtype=None):
     return data
 
 
-def generate_filepath(base_dir=".", prefix="file", extension=".dat"):
-    """
-    Generate a file path based on the current date and time.
-
-    Parameters:
-    base_dir : str
-        The base directory where the file will be saved.
-    prefix : str
-        The prefix for the file name.
-    extension : str
-        The file extension.
-
-    Returns:
-    str
-        The generated file path.
-    """
-    # Get the current date and time
-    current_time = datetime.now()
-
-    # Format the date and time
-    timestamp = current_time.strftime("%Y%m%d_%H%M%S")
-
-    # Construct the file name
-    filename = f"{prefix}_{timestamp}{extension}"
-
-    # Construct the full file path
-    filepath = os.path.join(base_dir, filename)
-
-    return filepath
-
-
 def get_tmp_filepath(file_path, unique_str="tmp"):
     """
     Append '_tmp' to the filename part of the given file path, before the file extension.
@@ -432,55 +314,6 @@ def add_to_buffer(buffer, vec):
     buffer[:-1] = buffer[1:]
     buffer[-1] = vec
     return
-
-
-def next_power_of_two(n):
-    # Handle case for non-positive input
-    if n <= 0:
-        return 1
-
-    power = 1
-    while power <= n:
-        power *= 2
-    return power
-
-
-def adjusted_cosine_similarity(a, b):
-    dot_product = np.dot(a, b)
-    norm_a = np.linalg.norm(a)
-    norm_b = np.linalg.norm(b)
-    if norm_a == 0 or norm_b == 0:
-        return 0
-    cosine_similarity = dot_product / (norm_a * norm_b)
-    magnitude_similarity = min(norm_a, norm_b) / max(norm_a, norm_b)
-    return cosine_similarity * magnitude_similarity
-
-
-def robust_variance(data):
-    median = np.median(data)
-    deviations = np.abs(data - median)
-    mad = np.median(deviations)
-    return (mad / 0.6745) ** 2
-
-
-def cosine_similarity(v1, v2):
-    # Calculate the magnitudes of the vectors
-    mag_v1 = np.linalg.norm(v1)
-    mag_v2 = np.linalg.norm(v2)
-
-    # Calculate the dot product of vectors
-    dot_product = np.dot(v1, v2)
-
-    if mag_v1 == 0 or mag_v2 == 0:
-        return 0
-
-    return dot_product / (mag_v1 * mag_v2)
-
-
-def angle_between_vectors(v1, v2):
-
-    # Calculate the cosine of the angle
-    return np.abs(np.arccos(cosine_similarity(v1, v2)))
 
 
 def compute_fwhm_dark_subtracted_image(image):
@@ -660,44 +493,20 @@ def signal_2d(signal, layout):
     return cur_signal_2d
 
 
-def dtype_to_float(dtype):
+def bind_socket(host, start_port, max_attempts=1):
+    """Bind a TCP socket to ``start_port``, or to one of the ports after it.
+
+    Up to ``max_attempts`` consecutive ports are tried; raises
+    ``RuntimeError`` when none can be bound. The hard-RTC listener tries one
+    port only, because its launcher knows no other.
     """
-    Convert a NumPy dtype to a unique float.
-
-    Parameters:
-    - dtype: NumPy dtype object
-
-    Returns:
-    - float: Unique float representing the dtype
-    """
-    for i, d in enumerate(NP_DATA_TYPES):
-        if dtype == d:
-            return i
-    return -1
-
-
-def float_to_dtype(dtype_float):
-    """
-    Convert a unique float back to the original NumPy dtype.
-
-    Parameters:
-    - dtype_float: Unique float representing the dtype
-
-    Returns:
-    - np.dtype: NumPy dtype object
-    """
-    return np.dtype(NP_DATA_TYPES[int(dtype_float)])
-
-
-def bind_socket(host, start_port, max_attempts=5):
-    """Bind a TCP socket, retrying across a short range of ports.
-
-    This is primarily used by hard-RTC launcher/listener code so child hardware
-    processes can recover from a busy preferred port without embedding their own
-    retry logic.
-    """
+    error = None
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # Allow reuse of socket addresses
+    if sys.platform == "win32":
+        # SO_REUSEADDR lets two Windows processes listen on one port.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     for attempt in range(max_attempts):
         try:
@@ -706,17 +515,12 @@ def bind_socket(host, start_port, max_attempts=5):
             logger.info("Bound socket to %s:%s", host, start_port + attempt)
             return sock
         except OSError as e:
+            error = e
             logger.warning("Failed to bind to %s:%s: %s", host, start_port + attempt, e)
-            if e.errno == socket.errno.EADDRINUSE:
-                logger.info("Address already in use. Trying next port.")
-            else:
-                logger.error("Unexpected socket bind failure. Stopping attempts.")
+            if e.errno != socket.errno.EADDRINUSE:
                 break
-    else:
-        # After all attempts, if no binding was successful, raise an exception
-        raise RuntimeError("Failed to bind socket after multiple attempts")
-
-    return -1
+    sock.close()
+    raise RuntimeError(f"Failed to bind {host}:{start_port}: {error}") from error
 
 
 _PRIORITY_WARNING_EMITTED = False
@@ -752,11 +556,6 @@ def raise_thread_priority(realtime_priority: int = 0):
         return None
 
 
-def decrease_nice(*_ignored):
-    """Deprecated: use :func:`raise_thread_priority`."""
-    return raise_thread_priority()
-
-
 def set_affinity_and_priority(thread_id, cpu_cores, realtime_priority: int = 0):
     """Pin the calling thread and raise its priority, logging what applied."""
     cores = set_affinity(cpu_cores)
@@ -775,25 +574,3 @@ def read_yaml_file(file_path):
     with open(file_path, "r") as file:
         conf = yaml.safe_load(file)
     return conf
-
-
-def read_input_with_timeout(timeout):
-    # Set the list of file descriptors to watch for input (stdin)
-    inputs = [sys.stdin]
-
-    # Use select to wait for input or timeout
-    readable, _, _ = select.select(inputs, [], [], timeout)
-
-    if readable:
-        user_input = sys.stdin.readline().strip()
-        return user_input
-    else:
-        return None
-
-
-def is_numeric(s):
-    try:
-        float(s)
-        return True
-    except ValueError:
-        return False

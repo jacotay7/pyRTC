@@ -1,5 +1,7 @@
 import numpy as np
 import importlib
+import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -161,6 +163,95 @@ def test_multi_stream_capture_covers_one_time_window(monkeypatch, tmp_path):
     # concurrent captures share most of their frame ids.
     ids = [set(loaded[name]["frame_ids"].tolist()) for name in ("wfs", "signal", "wfc")]
     assert len(ids[0] & ids[1] & ids[2]) >= 10
+
+
+def _private_telemetry(monkeypatch, tmp_path, *names):
+    streams = {name: private_stream(name, (2,), np.float32) for name in names}
+    monkeypatch.setattr(
+        tele_mod,
+        "open_stream",
+        lambda name, **kw: pyshmem.open(streams[name].name, readonly=True),
+    )
+    return tele_mod.Telemetry({"data_dir": str(tmp_path), "functions": []}), streams
+
+
+def _publish(stream, frames, stop=None):
+    for index in range(frames):
+        if stop is not None and stop.is_set():
+            return
+        time.sleep(0.02)
+        stream.write(np.full(2, index, dtype=np.float32))
+
+
+def test_save_keeps_the_frames_of_a_stream_that_stalls(monkeypatch, tmp_path):
+    telemetry, streams = _private_telemetry(monkeypatch, tmp_path, "wfs", "signal")
+    producers = [
+        threading.Thread(target=_publish, args=(streams["wfs"], 60)),
+        threading.Thread(target=_publish, args=(streams["signal"], 20)),  # then stops
+    ]
+    for producer in producers:
+        producer.start()
+    try:
+        with pytest.raises(TimeoutError, match="'signal' .* of 50 frames") as error:
+            telemetry.save(["wfs", "signal"], 50, timeout=0.5)
+    finally:
+        for producer in producers:
+            producer.join()
+
+    assert telemetry.most_recent_save in str(error.value)
+    loaded = telemetry.read_last_save()
+    assert len(loaded["wfs"]["frames"]) == 50
+    signal = loaded["signal"]
+    captured = len(signal["frames"])
+    assert 0 < captured <= 20
+    assert len(signal["timestamps"]) == len(signal["frame_ids"]) == captured
+    assert signal["frames"][-1].tolist() == [19.0, 19.0]
+    assert signal["metadata"]["requested_frame_count"] == 50
+
+
+def test_save_without_any_frame_leaves_no_session(monkeypatch, tmp_path):
+    # Windows cannot delete a mapped file, so the maps must be closed first.
+    maps = []
+    open_memmap = np.lib.format.open_memmap
+
+    def recording_open_memmap(*args, **kwargs):
+        maps.append(open_memmap(*args, **kwargs))
+        return maps[-1]
+
+    rmtree = shutil.rmtree
+
+    def rmtree_unmapped(*args, **kwargs):
+        assert maps and all(data._mmap.closed for data in maps)
+        rmtree(*args, **kwargs)
+
+    monkeypatch.setattr(np.lib.format, "open_memmap", recording_open_memmap)
+    monkeypatch.setattr("pyrtc.telemetry.shutil.rmtree", rmtree_unmapped)
+    telemetry, _streams = _private_telemetry(monkeypatch, tmp_path, "signal")
+    with pytest.raises(TimeoutError, match="nothing saved"):
+        telemetry.save("signal", 5, timeout=0.2)
+    assert list(tmp_path.iterdir()) == []
+    assert not [t for t in threading.enumerate() if t.name.startswith("telemetry-")]
+
+
+def test_save_checks_metadata_before_capturing(monkeypatch, tmp_path):
+    telemetry, streams = _private_telemetry(monkeypatch, tmp_path, "signal")
+    with pytest.raises(TypeError, match="metadata cannot be stored as JSON"):
+        telemetry.save("signal", 5, metadata={"loop": object()})
+    assert list(tmp_path.iterdir()) == []
+
+    stop = threading.Event()
+    producer = threading.Thread(target=_publish, args=(streams["signal"], 500, stop))
+    producer.start()
+    try:
+        path = telemetry.save(
+            "signal", 3, config={"gain": np.float32(0.5)}, metadata={"modes": np.arange(3)}
+        )
+    finally:
+        stop.set()
+        producer.join()
+    manifest = tele_mod.load_telemetry_manifest(path)
+    assert manifest["config"] == {"gain": 0.5}
+    assert manifest["metadata"] == {"modes": [0, 1, 2]}
 
 
 # ----------------------------------------------------------------------

@@ -9,6 +9,7 @@ manager and GUI layers can reuse.
 
 from __future__ import annotations
 
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
@@ -91,6 +92,8 @@ def _resolve_relative_path_fields(
         for key, item in value.items():
             is_path_field = isinstance(key, str) and key.endswith(("_file", "_dir", "_path"))
             is_component_file_entry = parent_key == "component_files"
+            if (is_path_field or is_component_file_entry) and isinstance(item, str):
+                item = os.path.expanduser(item)
             if (is_path_field or is_component_file_entry) and _is_relative_path_string(item):
                 resolved[key] = str((base_dir / item).resolve())
             else:
@@ -453,7 +456,7 @@ def _validate_manager_config(conf: Any, *, system_conf: Mapping[str, Any]) -> No
                     f"manager.component_restart_policies: policy for '{section_name}' must be one of {sorted(ALLOWED_RESTART_POLICIES)}"
                 )
 
-    for key in ("health_check_interval", "heartbeat_timeout", "rpc_timeout"):
+    for key in ("health_check_interval", "heartbeat_timeout", "rpc_timeout", "launch_timeout"):
         _validate_optional_numeric(conf, key, component, minimum=1e-6)
 
     if "component_modes" in conf:
