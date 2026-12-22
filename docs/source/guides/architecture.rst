@@ -110,6 +110,16 @@ Component Health
 
 ``error`` names the failing function and its exception. The log gets the traceback once, then a line every 10 s.
 
+``counters`` shows where a pipeline loses time or frames:
+
+.. code-block:: python
+
+   loop = manager.status()["components"]["loop"]["counters"]
+   loop["inputs"]["signal"]   # {'frames': 51234, 'skipped': 12, 'last_frame_age': 0.0008}
+   loop["workers"]            # calls, failures and last_call_age per worker function
+
+``skipped`` counts frames that were replaced by a newer one before the component read them, so it is not zero in a component that is slower than its input. Counters start at zero when the component is constructed.
+
 With ``manager.restart_policy: on-failure`` (or ``component_restart_policies`` per component) the manager restarts a failed component. It closes the component and constructs it again from the config, so changes made at run time are lost. Components that use it as their ``resource`` are rebuilt with it.
 
 Shared Memory

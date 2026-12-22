@@ -516,7 +516,8 @@ class HardwareLauncher:
 
         Besides ``state`` and ``error``, the result has ``unresponsive`` set
         when the child did not answer, and in ``failing`` the worker functions
-        that raise (see :meth:`pyrtc.component.Component.health_status`).
+        that raise and in ``counters`` its counters (see
+        :meth:`pyrtc.component.Component.health_status`).
         """
 
         if not self.is_process_alive():
@@ -550,6 +551,7 @@ class HardwareLauncher:
                 health["error"] = "component reported running=False"
             else:
                 health.update(state="running", failing=status["failing"])
+            health["counters"] = status.get("counters")
         health["last_contact_time"] = self.last_contact_time
         return health
 

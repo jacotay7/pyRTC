@@ -11,6 +11,7 @@ from pyrtc.modulator import Modulator
 from pyrtc.optimizer import Optimizer
 from pyrtc.component import Component, ComponentClosedError
 from pyrtc.manager import work
+from pyrtc.streams import open_stream
 
 opt_mod = importlib.import_module("pyrtc.optimizer")
 
@@ -574,3 +575,32 @@ def test_optimizer_init_failure_logs_and_raises(monkeypatch):
 
     with pytest.raises(RuntimeError, match="study failed"):
         Optimizer({"functions": []})
+
+
+def test_counters_report_frames_skips_and_failures():
+    stream = private_stream("signal", (2,), np.float32)
+    comp = bare_component(Component)
+    comp.register_input_stream("signal", open_stream(stream.name, readonly=True))
+    frame = np.zeros(2, dtype=np.float32)
+
+    def write(times):
+        for _ in range(times):
+            stream.write(frame)
+
+    comp.start()
+    write(3)
+    comp.read_stream("signal")  # first read: nothing was skipped yet
+    write(4)
+    comp.read_stream("signal")
+    counts = comp.counters()["inputs"]["signal"]
+    assert (counts["frames"], counts["skipped"]) == (2, 3)
+    assert 0.0 <= counts["last_frame_age"] < 5.0
+
+    comp.read_stream("signal", block=False)  # a peek consumes nothing
+    comp.stop()
+    write(10)
+    comp.start()
+    comp.read_stream("signal")
+    counts = comp.counters()["inputs"]["signal"]
+    assert (counts["frames"], counts["skipped"]) == (3, 3)
+    comp.close()
