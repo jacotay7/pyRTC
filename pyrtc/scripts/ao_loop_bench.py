@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from benchmarks.core_compute_bench import collect_system_info
+from pyrtc.scripts.core_compute_bench import collect_system_info
 from pyrtc.logging_utils import add_logging_cli_args, configure_logging_from_args, get_logger
 from pyrtc.loop import leaky_integrator_numba
 from pyrtc.streams import gpu_torch_available
@@ -526,7 +526,7 @@ def main(argv=None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     configure_logging_from_args(
-        args, app_name="pyrtc-ao-loop-bench", component_name="benchmarks.ao_loop_bench"
+        args, app_name="pyrtc-ao-loop-bench", component_name="pyrtc.scripts.ao_loop_bench"
     )
 
     results = run_ao_loop_benchmarks(

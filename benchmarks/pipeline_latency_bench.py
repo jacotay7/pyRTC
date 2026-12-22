@@ -1,6 +1,6 @@
 """End-to-end pipeline latency of the running synthetic SHWFS system.
 
-``benchmarks/ao_loop_bench.py`` times the compute kernels of one loop
+``pyrtc-ao-loop-bench`` times the compute kernels of one loop
 iteration in a single thread. This benchmark instead launches the synthetic
 SHWFS example (``examples/synthetic_shwfs/config.yaml``) through
 ``RTCManager`` — worker threads in soft-RTC mode, one process per component in
@@ -285,7 +285,7 @@ def run_pipeline_benchmarks(
     drift in host load affects every combination alike. ``summary`` holds
     the median across repeats of each statistic.
     """
-    from benchmarks.core_compute_bench import collect_system_info
+    from pyrtc.scripts.core_compute_bench import collect_system_info
 
     results = []
     for repeat in range(max(1, int(repeats))):

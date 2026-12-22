@@ -63,10 +63,12 @@ def build_validation_commands(venv_dir: Path, wheel_path: Path) -> list[list[str
                 "import pyrtc; "
                 "print('built wheel import OK'); "
                 "print(md.version('pyrtcao')); "
-                "print(sorted(pyrtc.__all__)[:5])"
+                "print(sorted(pyrtc.__all__)[:5]); "
+                "tops = {f.parts[0] for f in md.files('pyrtcao') if f.suffix == '.py'}; "
+                "assert tops == {'pyrtc'}, f'the wheel installs other packages: {tops}'"
             ),
         ],
-        [python_exe, "-m", "benchmarks.core_compute_bench", "--help"],
+        [python_exe, "-m", "pyrtc.scripts.core_compute_bench", "--help"],
     ]
 
 

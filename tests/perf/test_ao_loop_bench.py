@@ -1,7 +1,8 @@
 import json
 from pathlib import Path
 
-from benchmarks import ao_loop_bench, readme_benchmark_table
+from benchmarks import readme_benchmark_table
+from pyrtc.scripts import ao_loop_bench
 
 
 def test_run_ao_loop_benchmarks_cpu_quick_schema():

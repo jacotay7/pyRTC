@@ -137,7 +137,9 @@ aliases.
   requires. Without Qt the modules still import, with stand-in classes that
   raise `ImportError` when a window is built.
 - `examples/` — runnable systems (start with `examples/synthetic_shwfs/`, no
-  hardware needed). `benchmarks/` — perf smoke and benchmark scripts.
+  hardware needed). `benchmarks/` — perf smoke and benchmark scripts,
+  run from a checkout. They are not in the wheel, so the two with a console
+  command (`pyrtc-core-bench`, `pyrtc-ao-loop-bench`) are in `pyrtc/scripts/`.
 - `docs/source/` — Sphinx docs; `guides/` holds the narrative guides
   (architecture, streams, developer guide) and `components/` the per-component
   pages.
