@@ -31,7 +31,7 @@ One straightforward workflow is:
 	session_path = telemetry.save(
 		["wfs", "signal", "wfc", "psf_short"],
 		200,
-		semanticTags={
+		semantic_tags={
 			"wfs": ["wfs"],
 			"signal": ["signal", "slopes"],
 			"wfc": ["wfc", "control"],

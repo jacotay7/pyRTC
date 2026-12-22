@@ -29,7 +29,7 @@ See below for how to launch a hard-RTC equivalent.
   """
   First we import the relevant class.
 
-  Here I will give an example for a Pyramid Wavefront Sensor
+  Here I will give an example for a Shack-Hartmann Wavefront Sensor
   """
 
   #%% Run in interactive python or jupyter notebook to keep process alive
@@ -64,8 +64,8 @@ See below for how to launch a hard-RTC equivalent.
   conf = read_yaml_file("./EXAMPLE/config.yaml")
   """
 
-  #Initialize the WFS object
-  slopes = SlopesProcess(conf)
+  #Initialize the slopes object with its own section of the config
+  slopes = SlopesProcess(conf["slopes"])
   #Start the functions regiserted to the loop (i.e, expose)
   slopes.start()
 

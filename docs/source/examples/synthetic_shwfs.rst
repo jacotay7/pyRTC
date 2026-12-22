@@ -78,11 +78,10 @@ Both scripts print one status line per second. A typical line looks like:
 
 .. code-block:: text
 
-	t=  5.0s wfs= 199.6 Hz psf=  49.8 Hz residual_rms=0.0312 correction_rms=0.1098 strehl=0.914
+	t=  5.0s residual_rms=0.0091 correction_rms=0.0310 strehl=0.973 tiptilt=0.010
 
 The exact numbers will vary by host, but the important pattern is:
 
-- the synthetic WFS should stay close to its configured frame rate
 - the residual RMS should settle below the open-loop disturbance amplitude
 - the synthetic Strehl should rise when the loop is behaving sensibly
 
@@ -95,7 +94,7 @@ The intended telemetry workflow is intentionally small and NumPy-native:
 
 	from pyrtc import Telemetry
 
-	telem = Telemetry()
+	telem = Telemetry({"data_dir": "./data"})
 	telem.save("wfs", 1000)
 	telem.save(["wfs", "wfc"], 1000)
 	data = telem.read_last_save()
@@ -134,54 +133,9 @@ Config Layout
 
 The synthetic config deliberately uses the same top-level sections you will keep for a real system:
 
-.. code-block:: yaml
-
-	wfs:
-	  name: SyntheticSHWFS
-	  width: 32
-	  height: 32
-	  frame_rate_hz: 200
-	  sub_ap_spacing: 8
-	  functions:
-	    - expose
-
-	slopes:
-	  type: SHWFS
-	  signal_type: slopes
-	  sub_ap_spacing: 8
-	  sub_ap_offset_x: 0
-	  sub_ap_offset_y: 0
-	  functions:
-	    - compute_signal
-
-	wfc:
-	  name: SyntheticWFC
-	  num_actuators: 32
-	  num_modes: 32
-	  functions:
-	    - send_to_hardware
-
-	loop:
-	  gain: 0.35
-	  im_file: synthetic_identity_im.npy
-	  functions:
-	    - standard_integrator
-
-	psf:
-	  name: SyntheticScienceCamera
-	  width: 64
-	  height: 64
-	  integration: 10
-	  functions:
-	    - expose
-	    - integrate
-
-	manager:
-	  mode: soft-rtc
-	  component_files:
-	    wfs: ../../pyrtc/hardware/synthetic_shwfs.py
-	    wfc: ../../pyrtc/hardware/synthetic_wfc.py
-	    psf: ../../pyrtc/hardware/synthetic_science_camera.py
+.. literalinclude:: ../../../examples/synthetic_shwfs/config.yaml
+   :language: yaml
+   :end-before: graph_layout:
 
 The transition from synthetic hardware to real hardware should mostly leave `slopes`, `loop`, and high-level wiring alone. In a typical integration, the first file you replace is the `wfs` section and the subclass behind it.
 
@@ -200,7 +154,7 @@ For a wavefront sensor, the important rule is: populate `self.data` and then cal
 	class MyWavefrontSensor(WavefrontSensor):
 	    def __init__(self, conf):
 	        super().__init__(conf)
-	        self.serial_number = conf["serialNumber"]
+	        self.serial_number = conf["serial"]
 
 	    def expose(self):
 	        self.data = self.read_frame_from_camera_driver()
@@ -226,7 +180,7 @@ In both cases, that keeps the base-class shared-memory contract intact, which is
 Speed Expectations
 ------------------
 
-This quick-start example is deliberately small. On a normal development workstation, a `32x32` synthetic SHWFS at `200 Hz` and a `64x64` synthetic science camera at `50 Hz` should be comfortably attainable in soft-RTC mode.
+This quick-start example is deliberately small. On a normal development workstation, a `49x49` synthetic SHWFS at `200 Hz` and a `64x64` synthetic science camera at `50 Hz` should be comfortably attainable in soft-RTC mode.
 
 Use this example for:
 

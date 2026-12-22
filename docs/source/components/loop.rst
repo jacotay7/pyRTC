@@ -33,7 +33,7 @@ In this mode the control object lives in the same Python process as the rest of 
   loop = Loop(conf["loop"])
 
   # A calibrated system usually loads or computes IM first, then derives CM.
-  loop.IM = np.eye(loop.signal_size, loop.num_modes, dtype=np.float32)
+  loop.im = np.eye(loop.signal_size, loop.num_modes, dtype=np.float32)
   loop.compute_cm()
   loop.set_gain(0.1)
   loop.start()
