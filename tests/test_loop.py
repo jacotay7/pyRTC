@@ -814,6 +814,44 @@ def test_watchdog_config_is_validated(conf, match):
     assert loop_mod.Loop._validate_watchdog(None, "hold") == (None, "hold")
 
 
+@pytest.mark.parametrize("backed_by_gpu", [False, True])
+def test_loop_ignores_gpu_device_and_refuses_a_gpu_wfc(monkeypatch, caplog, backed_by_gpu):
+    """The integrators are numba kernels; torch tensors made them fail on every frame."""
+    signal, wfc = private_stream("signal", (4,), "f4"), private_stream("wfc", (2,), "f4")
+    signal.write(np.zeros(4, dtype=np.float32))
+    wfc.write(np.zeros(2, dtype=np.float32))
+    # As on a host with CUDA, where the requested device is kept.
+    monkeypatch.setattr("pyrtc.component.normalize_gpu_device", lambda device, *_: device)
+    requested = []
+    real_open = loop_mod.open_stream
+
+    def open_stream(name, gpu_device=None, **kwargs):
+        requested.append(gpu_device)
+        handle = real_open(name, **kwargs)
+        if name == wfc.name:
+            handle.gpu_enabled = backed_by_gpu
+        return handle
+
+    monkeypatch.setattr(loop_mod, "open_stream", open_stream)
+    conf = {
+        "input_streams": {"signal": signal.name},
+        "output_streams": {"wfc": wfc.name},
+        "functions": [],
+        "gpu_device": "cuda:0",
+    }
+    if backed_by_gpu:
+        with pytest.raises(ValueError, match="GPU-backed"):
+            loop_mod.Loop(conf)
+        return
+    loop = loop_mod.Loop(conf)
+    try:
+        assert loop.gpu_device is None
+        assert requested == [None, None]
+        assert "ignoring gpu_device=cuda:0" in caplog.text
+    finally:
+        loop.close()
+
+
 def _regularized_cm(seed=0):
     rng = np.random.default_rng(seed)
     im = rng.standard_normal((120, 60))

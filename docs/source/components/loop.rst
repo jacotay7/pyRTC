@@ -66,7 +66,8 @@ The loop class supports several control-related concepts that matter operational
 - `gain` and `leaky_gain` for integrator behavior
 - `num_dropped_modes` for excluding poorly behaved modes
 - interaction-matrix and control-matrix workflows
-- optional GPU-assisted paths when PyTorch is available
+- GPU matrix products for custom integrators when PyTorch is available (the
+  built-in integrators run on the CPU and ignore ``gpu_device``)
 - delay and limit settings for controller tuning
 
 In production use, the loop is usually one of the last components you tune after stream shapes, calibration files, and hardware-facing behavior are already stable.
