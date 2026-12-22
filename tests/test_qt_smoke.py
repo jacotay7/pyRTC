@@ -15,6 +15,7 @@ import threading
 import time
 
 import numpy as np
+import pyshmem
 import pytest
 
 from pyrtc import clear_shms
@@ -144,6 +145,73 @@ def test_viewer_renders_private_stream_offscreen(qapp):
         window.close()
         _process_events(qapp)
     assert window.panels == {}
+
+
+@requires_qt6
+def test_viewer_starts_without_a_stream_and_connects_when_it_appears(qapp):
+    from pyrtc.scripts import viewer_core
+
+    present = private_stream("qtpresent", (4, 4), np.float32)
+    present.write(np.ones((4, 4), dtype=np.float32))
+    late = private_stream("qtlate", (4, 4), np.float32)
+    late_name = late.name
+    late.close()
+    pyshmem.unlink(late_name)
+
+    window = viewer_core.MosaicViewerWindow(
+        [present.name, late_name], fps=30, geometry="row", pixel_scale=12.0
+    )
+    try:
+        assert sorted(window.panels) == [0]
+        assert sorted(window.placeholders) == [1]
+        window.reconnect_missing_streams()
+        assert sorted(window.placeholders) == [1]
+
+        late = pyshmem.create(late_name, shape=(4, 4), dtype=np.float32)
+        late.write(np.full((4, 4), 3.0, dtype=np.float32))
+        window.reconnect_missing_streams()
+        assert sorted(window.panels) == [0, 1]
+        assert window.placeholders == {}
+        np.testing.assert_array_equal(np.asarray(window.panels[1].image.get_array()), 3.0)
+    finally:
+        window.close()
+        _process_events(qapp)
+        late.close()
+        pyshmem.unlink(late_name)
+
+
+@requires_qt6
+@pytest.mark.parametrize("log_scale", [False, True])
+@pytest.mark.parametrize("limits", [(None, None), (-1.0, 1.0), (None, -5.0), (5.0, None)])
+def test_viewer_color_limits_stay_valid(qapp, log_scale, limits):
+    from pyrtc.scripts import viewer_core
+
+    signed = np.linspace(-1.0, 1.0, 16, dtype=np.float32).reshape(4, 4)
+    one_nan = signed.copy()
+    one_nan[0, 0] = np.nan
+    stream = private_stream("qtlimits", (4, 4), np.float32)
+    stream.write(signed)
+    window = viewer_core.MosaicViewerWindow(
+        [stream.name], 30, "square", 12.0, static_vmin=limits[0], static_vmax=limits[1]
+    )
+    try:
+        panel = window.panels[0]
+        panel._toggle_colorbar(True)
+        panel._toggle_log(log_scale)
+        for frame in (signed, one_nan, np.full((4, 4), np.nan), np.zeros((4, 4)), signed * 1e-7):
+            stream.write(frame.astype(np.float32))
+            panel.refresh()
+            panel.canvas.draw()
+            vmin, vmax = panel.image.get_clim()
+            assert np.isfinite([vmin, vmax]).all() and vmin < vmax
+            assert vmin > 0 or not log_scale
+            assert ("NaN/Inf" in panel.title_label.text()) == (not np.isfinite(frame).all())
+        stream.write(one_nan)
+        panel.refresh()
+        assert "nan" not in panel.min_label.text()
+    finally:
+        window.close()
+        _process_events(qapp)
 
 
 @requires_qt6
