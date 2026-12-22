@@ -222,6 +222,29 @@ def test_manager_can_start_again_after_close(private_system):
         manager.close()
 
 
+def test_mixed_soft_and_hard_components_start_from_fresh_streams(private_system):
+    """Soft components can read streams that a hard component creates."""
+    config_path, names = private_system
+    config = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    config["manager"]["component_modes"] = {"wfc": "hard-rtc"}
+    Path(config_path).write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    with RTCManager.from_config_file(config_path) as manager:
+        manager.start()
+        process = manager.get_component("wfc").process
+        status = manager.status()
+        assert status["state"] == "running"
+        assert status["components"]["wfc"]["mode"] == "hard-rtc"
+        assert status["components"]["loop"]["mode"] == "soft-rtc"
+        # The child's DM output follows the loop in this process.
+        shape = open_stream(names["wfc_2d"], readonly=True)
+        try:
+            shape.read_after(shape.count + 5, timeout=10.0)
+        finally:
+            shape.close()
+    process.wait(10.0)
+
+
 def test_frame_ids_propagate_through_the_synthetic_chain(private_system):
     """Every registered input carries the WFS frame id down to the DM (#35)."""
     config_path, names = private_system
