@@ -138,8 +138,12 @@ aliases.
   and use fully scoped enums (`Qt.AlignmentFlag.AlignCenter`), which PyQt6
   requires. Without Qt the modules still import, with stand-in classes that
   raise `ImportError` when a window is built.
+  `pyrtc-demo` and `pyrtc-init` read `examples/synthetic_shwfs/config.yaml`,
+  which the wheel installs as a data file; do not copy it into the package.
 - `examples/` — runnable systems (start with `examples/synthetic_shwfs/`, no
-  hardware needed). `benchmarks/` — perf smoke and benchmark scripts.
+  hardware needed). `benchmarks/` — perf smoke and benchmark scripts,
+  run from a checkout. They are not in the wheel, so the two with a console
+  command (`pyrtc-core-bench`, `pyrtc-ao-loop-bench`) are in `pyrtc/scripts/`.
 - `docs/source/` — Sphinx docs; `guides/` holds the narrative guides
   (architecture, streams, developer guide) and `components/` the per-component
   pages.
@@ -352,7 +356,9 @@ ruff check . && ruff format --check .    # lint, as in CI
   is used, which is how a `CorrectorSplitter` can sit in the `wfc` section
   and a `TorchImageReconstructor` in the `slopes` section. Code that reads a
   section's family-specific keys (`slopes.type`) must use `.get`.
-- torch 2.11 deprecates TorchScript (`torch.jit.script/save/load` warn).
+- torch 2.11 deprecates TorchScript (`torch.jit.script/save/load` warn), and
+  2.16 no longer has those functions, so tests use `.pt2` files and only cover
+  TorchScript when `torch.jit.load` exists.
   `TorchImageReconstructor` also loads `torch.export` `.pt2` files; exported
   modules raise `NotImplementedError` on `.eval()`. `nn.Module.to()` moves a
   model in place, so a runner built on a caller's module moves that module

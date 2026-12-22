@@ -150,7 +150,7 @@ See below for how to launch a hard-RTC equivalent.
   """
   Alternatively, read the config from a file
 
-  conf = read_yaml_file("./EXAMPLE/config.yaml")["wfs"]
+  conf = read_yaml_file("./EXAMPLE/config.yaml")["wfc"]
   """
 
   #Initialize the WFS object

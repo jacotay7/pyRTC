@@ -35,7 +35,7 @@ Two different things are reported here, and they should not be confused:
 These measurements were captured on the current GPU-enabled host with the closed-loop synthetic benchmark harness:
 
 ```bash
-python -m benchmarks.ao_loop_bench --output benchmarks/readme_benchmark_report.json --iterations 300 --warmup 30 --system-sizes 10 20 60
+pyrtc-ao-loop-bench --output benchmarks/readme_benchmark_report.json --iterations 300 --warmup 30 --system-sizes 10 20 60
 python benchmarks/readme_benchmark_table.py --report benchmarks/readme_benchmark_report.json --output benchmarks/readme_benchmark_table.md
 ```
 
@@ -207,10 +207,17 @@ Verify the install:
 python -c "import pyrtc; print(pyrtc.__all__)"
 ```
 
-Validate a system config before launch:
+Run a simulated adaptive-optics loop, without hardware or a source checkout:
 
 ```bash
-pyrtc-validate-config examples/synthetic_shwfs/config.yaml
+pyrtc-demo
+```
+
+Write that system's config as a starting point for your own, and check it:
+
+```bash
+pyrtc-init my_system.yaml
+pyrtc-validate-config my_system.yaml
 ```
 
 Export a telemetry session into AOTPy once the optional dependency is installed:
@@ -326,7 +333,7 @@ Viewer and CLI tools:
 
 ```bash
 pyrtc-view wfs --log-level INFO
-pyrtc-shm-monitor --log-dir logs
+pyrtc-shm-monitor strehl --log-dir logs
 pyshmem list                # streams are pyshmem streams; unlink/purge them with the pyshmem CLI
 pyrtc-measure-latency signal wfc --log-file latency.log
 pyrtc-isio-bridge to-isio wfs pyrtc_wfs   # mirror a stream to ImageStreamIO (milk/CACAO)

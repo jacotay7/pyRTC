@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from ast import literal_eval
-import importlib
-import importlib.util
 import inspect
 from pathlib import Path
+import re
+import shutil
 import subprocess
 from typing import Any
+
+import numpy as np
 import yaml
 
 from pyrtc.manager import DEFAULT_COMPONENT_ORDER, RTCManager
+from pyrtc.component_loading import import_symbol, import_symbol_from_file
 from pyrtc.component_descriptors import (
     describe_component_class,
     get_component_descriptor,
@@ -19,7 +22,7 @@ from pyrtc.component_descriptors import (
     list_component_sections,
 )
 from pyrtc.config_runtime import stream_alias_map
-from pyrtc.config_schema import read_system_config
+from pyrtc.config_schema import read_system_config, rebase_relative_paths
 from pyrtc.logging_utils import get_logger
 
 from .models import GraphEdgeModel, GraphNodeModel, GraphSnapshot
@@ -139,31 +142,8 @@ def _graph_layout_positions(config: dict[str, Any]) -> dict[str, dict[str, float
 
 def _import_component_class(class_path: str, component_file: str | None = None):
     if component_file:
-        module_path = Path(component_file).expanduser().resolve()
-        module_name = (
-            f"pyrtc_builder_{module_path.stem}_{abs(hash(str(module_path))) & 0xFFFFFFFF:x}"
-        )
-        spec = importlib.util.spec_from_file_location(module_name, module_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load component module from '{module_path}'")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        attr_name = class_path.rsplit(".", 1)[-1]
-        return getattr(module, attr_name)
-
-    if "." not in class_path:
-        for module_name in ("pyrtc.hardware", "pyrtc"):
-            try:
-                module = importlib.import_module(module_name)
-                if hasattr(module, class_path):
-                    return getattr(module, class_path)
-            except Exception:
-                continue
-        raise ImportError(f"Unable to resolve component class '{class_path}'")
-
-    module_name, attr_name = class_path.rsplit(".", 1)
-    module = importlib.import_module(module_name)
-    return getattr(module, attr_name)
+        return import_symbol_from_file(component_file, class_path.rsplit(".", 1)[-1])
+    return import_symbol(class_path)
 
 
 def _default_value_for_field(field_descriptor) -> Any:
@@ -219,9 +199,42 @@ def _parse_float_list(raw_value: Any) -> list[float]:
     return values
 
 
-def _coerce_runtime_value(raw_value: Any, field_type: str) -> Any:
-    if raw_value is None:
-        return None
+def _numbers_from_strings(value: Any) -> Any:
+    """Turn numeric strings (``inf``, ``1e-3``, which YAML keeps as text) into floats."""
+
+    if isinstance(value, list):
+        return [_numbers_from_strings(item) for item in value]
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _parse_container(raw_value: Any, container: type) -> Any:
+    """Parse a list or mapping typed in Python or YAML syntax."""
+
+    parsed = raw_value
+    if isinstance(raw_value, str):
+        try:
+            parsed = literal_eval(raw_value)
+        except (ValueError, SyntaxError):
+            try:
+                parsed = yaml.safe_load(raw_value)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"Unable to parse {raw_value!r}") from exc
+    if container is list and isinstance(parsed, tuple):
+        parsed = list(parsed)
+    if not isinstance(parsed, container):
+        kind = "list" if container is list else "mapping"
+        raise ValueError(f"Expected a {kind}, got {raw_value!r}")
+    return parsed
+
+
+def _coerce_member(raw_value: Any, field_type: str) -> Any:
+    """Convert ``raw_value`` to one non-union field type."""
+
     if field_type == "int":
         return int(raw_value)
     if field_type == "float":
@@ -235,39 +248,60 @@ def _coerce_runtime_value(raw_value: Any, field_type: str) -> Any:
         if normalized in {"0", "false", "no", "off"}:
             return False
         raise ValueError(f"Unable to parse boolean value from {raw_value!r}")
-    if field_type == "str | None":
-        text = str(raw_value)
-        return None if text == "" else text
-    if field_type == "dict | None":
-        if isinstance(raw_value, dict):
-            return dict(raw_value)
-        text = str(raw_value).strip()
-        if not text:
-            return None
-        parsed = yaml.safe_load(text)
-        if parsed is not None and not isinstance(parsed, dict):
-            raise ValueError("Mapping fields must parse to a dict")
-        return parsed
-    if field_type == "dict[str,str]":
-        if isinstance(raw_value, dict):
-            return {str(key): str(value) for key, value in raw_value.items()}
-        parsed = yaml.safe_load(str(raw_value))
-        if not isinstance(parsed, dict):
-            raise ValueError("Mapping fields must parse to a dict")
-        return {str(key): str(value) for key, value in parsed.items()}
-    if field_type in {"list[str]", "list[float]"}:
-        if isinstance(raw_value, list):
-            value = raw_value
-        else:
-            if field_type == "list[float]":
-                return _parse_float_list(raw_value)
-            value = literal_eval(str(raw_value))
-        if field_type == "list[float]":
-            return _parse_float_list(value)
-        if not isinstance(value, list):
-            raise ValueError("List fields must parse to a list")
-        return [str(item) for item in value]
-    return raw_value if not isinstance(raw_value, str) else str(raw_value)
+    if field_type == "str":
+        return str(raw_value)
+    if field_type == "list[float]":
+        return _parse_float_list(raw_value)
+    if field_type.startswith("list"):
+        parsed = _parse_container(raw_value, list)
+        if field_type == "list[str]":
+            return [str(item) for item in parsed]
+        if field_type == "list[int]":
+            return [int(item) for item in parsed]
+        return _numbers_from_strings(parsed)
+    if field_type.startswith("dict"):
+        parsed = _parse_container(raw_value, dict)
+        if field_type == "dict[str,str]":
+            return {str(key): str(value) for key, value in parsed.items()}
+        return dict(parsed)
+    return raw_value
+
+
+def _coerce_runtime_value(raw_value: Any, field_type: str) -> Any:
+    """Convert an edited value (usually text) to ``field_type``.
+
+    ``field_type`` is a descriptor type such as ``int`` or
+    ``float | list[float] | str | None``. The members of a union are tried in
+    order. Empty text means ``None`` where the type allows it.
+    """
+
+    if raw_value is None:
+        return None
+    members = [member.strip() for member in field_type.split("|")]
+    text = raw_value.strip() if isinstance(raw_value, str) else None
+    if text == "" and "None" in members:
+        return None
+    members = [member for member in members if member != "None"]
+    if text and text[0] == "[" and any(member.startswith("list") for member in members):
+        # Text that looks like a list is one: do not fall back to "str" on a typo.
+        members = [member for member in members if member.startswith("list")]
+    for index, member in enumerate(members):
+        try:
+            return _coerce_member(raw_value, member)
+        except (TypeError, ValueError):
+            if index == len(members) - 1:
+                raise
+    return raw_value
+
+
+def format_parameter_value(value: Any) -> str:
+    """Return the editor text for a parameter; :func:`_coerce_runtime_value` reads it back."""
+
+    if value is None:
+        return ""
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    return str(value)
 
 
 class ManagerAdapter:
@@ -275,6 +309,7 @@ class ManagerAdapter:
         self.manager: RTCManager | None = None
         self.config: dict[str, Any] | None = None
         self.config_path: str | None = None
+        self.backup_path: str | None = None
         self._last_status: dict[str, Any] | None = None
 
     def is_loaded(self) -> bool:
@@ -318,6 +353,7 @@ class ManagerAdapter:
         manager = self.ensure_manager()
         if manager.state in {"running", "degraded", "failed", "starting", "stopping"}:
             raise RuntimeError("Stop the system before changing manager mode")
+        self.config["manager"] = {**self.config.get("manager", {}), "mode": mode}
         self._replace_manager(
             RTCManager.from_config(self.config, config_path=self.config_path, mode=mode)
         )
@@ -353,15 +389,36 @@ class ManagerAdapter:
             logger.exception("Failed to close the RTC manager")
 
     def save_config(self, path: str | None = None) -> str:
+        """Write the config as YAML and return its path.
+
+        Relative paths in the config keep pointing at the same files when it
+        is saved to another directory. YAML comments are not kept, so a file
+        that has some is first copied to ``<name>.bak`` (``backup_path``).
+        """
+
         if not self.config:
             raise RuntimeError("No config is loaded")
         destination = path or self.config_path
         if not destination:
             raise RuntimeError("No destination path is available")
-        resolved = str(Path(destination).expanduser().resolve())
-        Path(resolved).write_text(yaml.safe_dump(self.config, sort_keys=False), encoding="utf-8")
-        self.config_path = resolved
-        return resolved
+        target = Path(destination).expanduser().resolve()
+        if self.config_path:
+            self.config = rebase_relative_paths(
+                self.config, Path(self.config_path).parent, target.parent
+            )
+        self.backup_path = None
+        if target.exists() and re.search(
+            r"(^|\s)#", target.read_text(encoding="utf-8", errors="replace")
+        ):
+            backup = target.with_name(target.name + ".bak")
+            shutil.copy2(target, backup)
+            self.backup_path = str(backup)
+        target.write_text(yaml.safe_dump(self.config, sort_keys=False), encoding="utf-8")
+        moved = self.config_path != str(target)
+        self.config_path = str(target)
+        if moved and self.manager is not None and not self.manager.runtimes:
+            self._rebuild_manager()
+        return self.config_path
 
     def get_component_position(
         self, section_name: str, *, default_index: int | None = None
@@ -477,6 +534,8 @@ class ManagerAdapter:
 
         component_conf: dict[str, Any] = {}
         for field_descriptor in descriptor.all_fields:
+            if field_descriptor.default is None and not field_descriptor.required:
+                continue  # leave it out, so the component applies its own default
             component_conf[field_descriptor.name] = _default_value_for_field(field_descriptor)
         if "name" in descriptor.field_map and not component_conf.get("name"):
             component_conf["name"] = descriptor.class_name
@@ -658,7 +717,9 @@ class ManagerAdapter:
 
     def validate(self) -> dict[str, Any]:
         manager = self.ensure_manager()
-        self.config = manager.validate()
+        # The manager keeps the normalized copy, with absolute paths. The config
+        # the user edits and saves stays as written.
+        manager.validate()
         self._last_status = manager.status()
         return self.config
 
@@ -852,6 +913,9 @@ class ManagerAdapter:
         for field_descriptor in descriptor.all_fields if descriptor is not None else ():
             value = conf.get(field_descriptor.name, field_descriptor.default)
             live_value = self.get_parameter(section_name, field_descriptor.name, fallback=value)
+            if "dict" in field_descriptor.field_type and not isinstance(live_value, dict):
+                # The attribute can be the object built from the mapping (loop.predictor).
+                live_value = value
             rows.append(
                 {
                     "name": field_descriptor.name,
@@ -905,48 +969,76 @@ class ManagerAdapter:
         return fallback
 
     def set_parameter(self, section_name: str, name: str, raw_value: Any) -> Any:
+        """Set one parameter in the config and, if it is live, on the running component."""
+
+        return self.set_parameters(section_name, {name: raw_value})[name]
+
+    def set_parameters(self, section_name: str, raw_values: dict[str, Any]) -> dict[str, Any]:
+        """Set several parameters; nothing changes unless every value can be parsed."""
+
         if not self.config or section_name not in self.config:
             raise KeyError(section_name)
         descriptor = self._descriptor_for_section(section_name)
+        field_map = descriptor.field_map if descriptor is not None else {}
         runtime_defs = {
             row["name"]: row for row in self._runtime_parameter_definitions(section_name)
         }
-        field_type = "str"
-        if descriptor is not None and name in descriptor.field_map:
-            field_type = descriptor.field_map[name].field_type
-        elif name in runtime_defs:
-            field_type = runtime_defs[name]["type"]
-        elif name == "class_file":
-            field_type = "str | None"
-        elif name in {"input_streams", "output_streams"}:
-            field_type = "dict[str,str]"
-        value = _coerce_runtime_value(raw_value, field_type)
 
-        persist_in_config = name in self.config[section_name] or bool(
-            runtime_defs.get(name, {}).get("persist", False)
-        )
-        if persist_in_config:
-            self.config[section_name][name] = value
+        values = {}
+        for name, raw_value in raw_values.items():
+            field_type = "str"
+            if name in field_map:
+                field_type = field_map[name].field_type
+                if field_map[name].default is None and not field_map[name].required:
+                    field_type += " | None"
+            elif name in runtime_defs:
+                field_type = runtime_defs[name]["type"]
+            elif name == "class_file":
+                field_type = "str | None"
+            elif name in {"input_streams", "output_streams"}:
+                field_type = "dict[str,str]"
+            try:
+                values[name] = _coerce_runtime_value(raw_value, field_type)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name}: expected {field_type}, got {raw_value!r}") from exc
 
         manager = self.ensure_manager()
-        if persist_in_config:
-            manager.config[section_name][name] = value
+        for name, value in values.items():
+            runtime_only = name in runtime_defs and name not in field_map
+            if (
+                name in self.config[section_name]
+                or not runtime_only
+                or runtime_defs[name].get("persist", False)
+            ):
+                # A cleared field without a default means "not configured". One
+                # with a default keeps the explicit null (watchdog_timeout).
+                field_descriptor = field_map.get(name)
+                clear = value is None and (
+                    field_descriptor is None or field_descriptor.default is None
+                )
+                for section in (self.config[section_name], manager.config[section_name]):
+                    if clear:
+                        section.pop(name, None)
+                    else:
+                        section[name] = value
+            self._set_live_parameter(manager, section_name, name, value)
+        return values
+
+    @staticmethod
+    def _set_live_parameter(manager, section_name: str, name: str, value: Any) -> None:
         if (
-            manager.state in {"running", "degraded", "failed"}
-            and section_name in manager.runtimes
-            and _is_live_runtime_field(name)
+            manager.state not in {"running", "degraded", "failed"}
+            or section_name not in manager.runtimes
+            or not _is_live_runtime_field(name)
         ):
-            runtime = manager.runtimes[section_name]
-            target = manager.get_component(section_name)
-            if runtime.mode == "hard-rtc" and hasattr(target, "set_property"):
-                result = target.set_property(name, value)
-                if result == -1 and getattr(target, "last_error", None):
-                    raise RuntimeError(target.last_error)
-            else:
-                if not hasattr(target, name):
-                    return value
-                setattr(target, name, value)
-        return value
+            return
+        target = manager.get_component(section_name)
+        if manager.runtimes[section_name].mode == "hard-rtc" and hasattr(target, "set_property"):
+            result = target.set_property(name, value)
+            if result == -1 and getattr(target, "last_error", None):
+                raise RuntimeError(target.last_error)
+        elif hasattr(target, name):
+            setattr(target, name, value)
 
     def build_graph_snapshot(
         self, status: dict[str, Any] | None = None, *, runtime_controls_enabled: bool = True

@@ -18,6 +18,8 @@ def test_build_validation_commands_include_wheel_and_import_check(tmp_path):
 
     assert commands[0][0:3] == [validate_dist_install.sys.executable, "-m", "venv"]
     assert str(wheel_path) in commands[2]
-    assert commands[3][1] == "-c"
-    assert "import pyrtc" in commands[3][2]
+    assert commands[3][2] == "-c"
+    assert "import pyrtc" in commands[3][3]
+    # Isolated, or the checkout in the current directory hides the wheel.
+    assert all(command[1] == "-I" for command in commands[1:])
     assert commands[4][-1] == "--help"

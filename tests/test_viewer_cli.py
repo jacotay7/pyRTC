@@ -306,7 +306,7 @@ def test_rebuild_grid_preserves_failed_stream_cells_as_unavailable(monkeypatch):
                 raise FileNotFoundError(name)
             self.name = name
 
-    monkeypatch.setattr(viewer_core, "Stream2DWidget", _Panel)
+    monkeypatch.setattr(viewer_core, "StreamWidget", _Panel)
     monkeypatch.setattr(viewer_core, "UnavailableStreamPlaceholder", _Placeholder)
     monkeypatch.setattr(viewer_core, "StreamConnection", _Connection)
 
@@ -340,3 +340,17 @@ def test_rebuild_grid_preserves_failed_stream_cells_as_unavailable(monkeypatch):
     assert sorted(window.placeholders) == [1]
     assert isinstance(window.placeholders[1], _Placeholder)
     assert window._last_panel_errors == 1
+
+
+def test_view_accepts_limits_in_exponent_notation_and_does_not_pin_by_default(monkeypatch):
+    launched = []
+    pinned = []
+    monkeypatch.setattr(viewer_core, "launch_mosaic_viewer", lambda *args: launched.append(args))
+    monkeypatch.setattr(view.utils, "set_affinity", pinned.append)
+
+    view.main(["wfc_2d", "-1e-6", "1e-6"])
+    view.main(["wfc_2d", "--affinity", "3"])
+
+    _argv, names, _fps, _geometry, _scale, vmin, vmax, _theme = launched[0]
+    assert (names, vmin, vmax) == (["wfc_2d"], -1e-6, 1e-6)
+    assert pinned == [3]

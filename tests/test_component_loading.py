@@ -193,3 +193,18 @@ def test_identical_copy_of_a_pyrtc_module_resolves_to_the_installed_module(tmp_p
     edited.parent.mkdir(parents=True)
     edited.write_bytes(copy.read_bytes() + b"\n# local edit\n")
     assert import_symbol_from_file(str(edited), "Loop") is not Loop
+
+
+def test_missing_vendor_sdk_is_named_in_the_error(monkeypatch):
+    import sys
+
+    from pyrtc.config_schema import _validate_component_class_and_streams
+    from pyrtc.utils import ConfigValidationError
+
+    monkeypatch.setitem(sys.modules, "bmc", None)  # any import of it fails
+    monkeypatch.setitem(sys.modules, "pyrtc.hardware.bmc_dm", None)
+
+    with pytest.raises(ImportError, match="vendor SDK or optional dependency is not installed"):
+        import_symbol("BMCDM")
+    with pytest.raises(ConfigValidationError, match="vendor SDK"):
+        _validate_component_class_and_streams("wfc", {"class_name": "BMCDM"})

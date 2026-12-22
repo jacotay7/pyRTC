@@ -508,7 +508,10 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
         ),
         optional_fields=(
             ConfigFieldDescriptor(
-                "model_file", "str", "TorchScript model file (torch.jit.save).", default=""
+                "model_file",
+                "str",
+                "Exported model (.pt2, torch.export.save), or TorchScript with older torch.",
+                default="",
             ),
             ConfigFieldDescriptor(
                 "model_factory",

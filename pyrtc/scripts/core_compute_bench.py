@@ -647,7 +647,7 @@ def main(argv=None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     configure_logging_from_args(
-        args, app_name="pyrtc-core-bench", component_name="benchmarks.core_compute_bench"
+        args, app_name="pyrtc-core-bench", component_name="pyrtc.scripts.core_compute_bench"
     )
 
     results = run_core_compute_benchmarks(

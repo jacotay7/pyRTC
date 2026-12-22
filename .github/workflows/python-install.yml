@@ -9,7 +9,41 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+  actions: read  # benchmarks/perf_history.py downloads artifacts of earlier runs
+
+# A new push to a pull request cancels the run of the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # The wheel is pure Python, so one build and check covers every job.
+  wheel:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build distribution artifacts
+        run: python -m build
+
+      - name: Validate package metadata
+        run: python -m twine check dist/*
+
+      - name: Verify built wheel installs cleanly
+        run: python pyrtc/scripts/validate_dist_install.py --dist-dir dist
+
   install:
     runs-on: ubuntu-latest
     strategy:
@@ -25,6 +59,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -35,14 +73,11 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install -r requirements-test.txt
 
-      - name: Build distribution artifacts
-        run: python -m build
-
-      - name: Validate package metadata
-        run: python -m twine check dist/*
-
-      - name: Verify built wheel installs cleanly
-        run: python pyrtc/scripts/validate_dist_install.py --dist-dir dist
+      # The torch tests skip without torch. One job runs them, with the CPU
+      # build, which is much smaller than the CUDA build on PyPI.
+      - name: Install CPU torch
+        if: matrix.python-version == '3.12'
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 
       - name: Verify import
         run: python -c "import pyrtc; print('pyrtc import OK')"
@@ -65,6 +100,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -80,15 +119,6 @@ jobs:
       # free-threaded builds.
       - name: Install simulator extras
         run: python -m pip install ".[oopao,specula]"
-
-      - name: Build distribution artifacts
-        run: python -m build
-
-      - name: Validate package metadata
-        run: python -m twine check dist/*
-
-      - name: Verify built wheel installs cleanly
-        run: python pyrtc/scripts/validate_dist_install.py --dist-dir dist
 
       - name: Run system and notebook smoke tests
         run: pytest tests/system tests/notebooks -q --no-cov
@@ -157,6 +187,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.14t"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Install package
         run: |
@@ -188,6 +222,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Install package
         run: |
@@ -212,6 +250,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -220,4 +262,4 @@ jobs:
         run: python -m pip install .[docs]
 
       - name: Build documentation
-        run: sphinx-build -b html docs/source docs/source/_build/html
+        run: sphinx-build -W --keep-going -b html docs/source docs/source/_build/html

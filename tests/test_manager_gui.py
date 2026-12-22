@@ -1,4 +1,8 @@
+import copy
 from pathlib import Path
+
+import numpy as np
+import pytest
 
 from testsupport import private_synthetic_config
 from pyrtc import RTCManager, clear_shms
@@ -8,12 +12,69 @@ from pyrtc.gui.manager_adapter import (
     _coerce_runtime_value,
     _is_live_runtime_field,
     _ordered_sections,
+    format_parameter_value,
 )
 from pyrtc.scripts import manager_gui
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_CONFIG_PATH = REPO_ROOT / "examples" / "synthetic_shwfs" / "config.yaml"
+
+
+def _write_config(path, *, mode="hard-rtc"):
+    text = SYNTHETIC_CONFIG_PATH.read_text(encoding="utf-8")
+    text = text.replace("mode: soft-rtc", f"mode: {mode}")
+    text = text.replace("  gain: 0.3\n", "  gain: 0.3  # tuned on sky\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return text
+
+
+def test_save_keeps_the_selected_mode_and_backs_up_comments(tmp_path):
+    path = tmp_path / "config.yaml"
+    original = _write_config(path)
+    adapter = ManagerAdapter()
+    adapter.load_config(str(path))
+    assert adapter.selected_mode() == "hard-rtc"
+
+    adapter.set_mode("soft-rtc")
+    adapter.save_config()
+
+    assert read_system_config(path, validate=False)["manager"]["mode"] == "soft-rtc"
+    assert Path(adapter.backup_path).read_text(encoding="utf-8") == original
+
+    adapter.save_config()  # no comments left, so the backup is not overwritten
+    assert adapter.backup_path is None
+    assert (tmp_path / "config.yaml.bak").read_text(encoding="utf-8") == original
+
+
+def _check_save_as_keeps_relative_paths(tmp_path, *, validate_first):
+    _write_config(tmp_path / "a" / "config.yaml")
+    adapter = ManagerAdapter()
+    adapter.load_config(str(tmp_path / "a" / "config.yaml"))
+    if validate_first:
+        # The class_file entries are relative to the example's directory.
+        for section in adapter.config.values():
+            section.pop("class_file", None)
+        adapter.config["manager"].pop("component_files")
+        adapter._rebuild_manager()
+        adapter.validate()
+
+    target = tmp_path / "b" / "c" / "config.yaml"
+    target.parent.mkdir(parents=True)
+    adapter.save_config(str(target))
+
+    saved = read_system_config(target, validate=False)
+    assert saved["loop"]["im_file"] == "../../a/synthetic_im.npy"
+    assert adapter.manager.config_path == str(target.resolve())
+
+
+def test_save_as_keeps_relative_paths_pointing_at_the_same_files(tmp_path):
+    _check_save_as_keeps_relative_paths(tmp_path, validate_first=False)
+
+
+def test_save_as_after_validate_keeps_relative_paths(tmp_path):
+    _check_save_as_keeps_relative_paths(tmp_path, validate_first=True)
 
 
 def test_manager_gui_parser_supports_mode_theme_and_refresh():
@@ -416,3 +477,110 @@ def test_coerce_runtime_value_parses_infinite_float_lists():
 
     assert value[0] == float("-inf")
     assert value[1] == float("inf")
+
+
+@pytest.mark.parametrize(
+    ("value", "field_type"),
+    [
+        (30.0, "float | None"),
+        (None, "float | None"),
+        (3, "int | None"),
+        (True, "bool"),
+        ("gains.npy", "list[float] | str | None"),
+        ([0.5, 1.0], "list[float] | str | None"),
+        (0.8, "float | list[float] | str | None"),
+        ([-0.1, 0.2], "float | list[float] | str | None"),
+        ("limits.npy", "float | list[float] | str | None"),
+        ([8, 8], "list[int] | None"),
+        ([float("-inf"), [1.0, 2.0]], "list"),
+        ([{"name": "woofer", "stream": "w", "modes": 2}], "list"),
+        (["10,12", "30,12"], "list[str]"),
+        ({"type": "kl", "ignore_piston": True, "r0": None}, "dict | None"),
+        ({"signal": "signal"}, "dict[str,str]"),
+    ],
+)
+def test_parameter_text_round_trips_for_every_field_type(value, field_type):
+    parsed = _coerce_runtime_value(format_parameter_value(value), field_type)
+
+    assert parsed == value
+    assert type(parsed) is type(value)
+
+
+def test_parameter_text_handles_arrays_exponents_and_typos():
+    array = np.array([0.5, 1.5])
+    assert _coerce_runtime_value(format_parameter_value(array), "list[float] | None") == [0.5, 1.5]
+    assert _coerce_runtime_value("[1e-3, inf]", "list") == [1e-3, float("inf")]
+    with pytest.raises(ValueError):
+        _coerce_runtime_value("[0.1, oops]", "list[float] | str | None")
+
+
+def test_writing_back_every_displayed_parameter_leaves_the_config_unchanged():
+    adapter = ManagerAdapter()
+    adapter.load_config(str(SYNTHETIC_CONFIG_PATH))
+
+    for section in ("wfs", "slopes", "loop", "wfc", "psf"):
+        before = copy.deepcopy(adapter.config[section])
+        rows = [row for row in adapter.get_component_parameters(section) if row["name"] in before]
+        adapter.set_parameters(
+            section, {row["name"]: format_parameter_value(row["value"]) for row in rows}
+        )
+        assert adapter.config[section] == before
+    adapter.validate()
+
+
+def test_set_parameters_changes_nothing_when_one_value_is_invalid():
+    adapter = ManagerAdapter()
+    adapter.load_config(str(SYNTHETIC_CONFIG_PATH))
+    before = copy.deepcopy(adapter.config["loop"])
+
+    with pytest.raises(ValueError, match="conditioning"):
+        adapter.set_parameters("loop", {"gain": "0.5", "conditioning": "high"})
+
+    assert adapter.config["loop"] == before
+
+
+def test_set_parameter_adds_and_clears_an_optional_field():
+    adapter = ManagerAdapter()
+    adapter.load_config(str(SYNTHETIC_CONFIG_PATH))
+
+    adapter.set_parameter("wfc", "command_cap", "0.5")
+    assert adapter.config["wfc"]["command_cap"] == 0.5
+    assert adapter.manager.config["wfc"]["command_cap"] == 0.5
+    adapter.set_parameter("wfc", "command_cap", "")
+    assert "command_cap" not in adapter.config["wfc"]
+
+    # null has a meaning of its own where the default is not None.
+    adapter.set_parameter("loop", "watchdog_timeout", "")
+    assert adapter.config["loop"]["watchdog_timeout"] is None
+
+
+def test_added_component_leaves_out_optional_fields_without_a_default():
+    adapter = ManagerAdapter()
+    adapter.load_config(str(SYNTHETIC_CONFIG_PATH))
+
+    adapter.add_component("slopes_copy", template_section="slopes")
+
+    added = adapter.config["slopes_copy"]
+    assert added["type"] == ""  # required, for the user to fill in
+    assert not {"pupils_radius", "sub_ap_spacing", "affinity"} & set(added)
+
+
+def test_mapping_field_shows_the_config_not_the_object_built_from_it():
+    adapter = ManagerAdapter()
+    adapter.load_config(str(SYNTHETIC_CONFIG_PATH))
+    adapter.set_parameter("loop", "predictor", "{type: ar_kalman}")
+
+    class _Loop:
+        predictor = object()
+
+    class _Runtime:
+        mode = "soft-rtc"
+        component_class = _Loop
+
+    adapter.manager.state = "running"
+    adapter.manager.runtimes = {"loop": _Runtime()}
+    adapter.manager.get_component = lambda _section: _Loop()
+
+    rows = {row["name"]: row["value"] for row in adapter.get_component_parameters("loop")}
+
+    assert rows["predictor"] == {"type": "ar_kalman"}

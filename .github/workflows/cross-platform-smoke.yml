@@ -9,6 +9,14 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run of the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   smoke:
     runs-on: ${{ matrix.os }}
@@ -29,6 +37,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Upgrade pip
         run: python -m pip install --upgrade pip
@@ -38,15 +50,6 @@ jobs:
 
       - name: Install test dependencies
         run: python -m pip install -r requirements-test.txt
-
-      - name: Build distribution artifacts
-        run: python -m build
-
-      - name: Validate package metadata
-        run: python -m twine check dist/*
-
-      - name: Verify built wheel installs cleanly
-        run: python pyrtc/scripts/validate_dist_install.py --dist-dir dist
 
       - name: Verify import
         run: python -c "import pyrtc; print('pyrtc import OK')"

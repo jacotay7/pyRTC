@@ -84,29 +84,49 @@ def _is_relative_path_string(value: Any) -> bool:
     return not Path(value).is_absolute()
 
 
-def _resolve_relative_path_fields(
-    value: Any, *, base_dir: Path, parent_key: str | None = None
-) -> Any:
+def _convert_relative_path_fields(value: Any, convert, *, parent_key: str | None = None) -> Any:
     if isinstance(value, Mapping):
-        resolved = {}
+        converted = {}
         for key, item in value.items():
             is_path_field = isinstance(key, str) and key.endswith(("_file", "_dir", "_path"))
             is_component_file_entry = parent_key == "component_files"
             if (is_path_field or is_component_file_entry) and isinstance(item, str):
                 item = os.path.expanduser(item)
             if (is_path_field or is_component_file_entry) and _is_relative_path_string(item):
-                resolved[key] = str((base_dir / item).resolve())
+                converted[key] = convert(item)
             else:
-                resolved[key] = _resolve_relative_path_fields(
-                    item, base_dir=base_dir, parent_key=str(key)
-                )
-        return resolved
+                converted[key] = _convert_relative_path_fields(item, convert, parent_key=str(key))
+        return converted
     if isinstance(value, list):
         return [
-            _resolve_relative_path_fields(item, base_dir=base_dir, parent_key=parent_key)
-            for item in value
+            _convert_relative_path_fields(item, convert, parent_key=parent_key) for item in value
         ]
     return value
+
+
+def _resolve_relative_path_fields(value: Any, *, base_dir: Path) -> Any:
+    return _convert_relative_path_fields(value, lambda item: str((base_dir / item).resolve()))
+
+
+def rebase_relative_paths(conf: Any, old_dir: str | Path, new_dir: str | Path) -> Any:
+    """Return ``conf`` with paths relative to ``old_dir`` made relative to ``new_dir``.
+
+    A config resolves relative paths against its own directory, so this is
+    needed when a config is saved somewhere else.
+    """
+
+    old_dir, new_dir = Path(old_dir).resolve(), Path(new_dir).resolve()
+    if old_dir == new_dir:
+        return conf
+
+    def _rebase(item: str) -> str:
+        target = (old_dir / item).resolve()
+        try:
+            return Path(os.path.relpath(target, new_dir)).as_posix()
+        except ValueError:  # another drive on Windows
+            return str(target)
+
+    return _convert_relative_path_fields(conf, _rebase)
 
 
 def _is_valid_manager_section(section_name: str, system_conf: Mapping[str, Any]) -> bool:
@@ -244,7 +264,7 @@ def _validate_component_class_and_streams(
         )
     except Exception as exc:
         raise ConfigValidationError(
-            f"{section_name}: unable to resolve class_name '{class_name}'"
+            f"{section_name}: unable to resolve class_name '{class_name}': {exc}"
         ) from exc
 
     descriptor = describe_component_class(component_class)
@@ -544,7 +564,7 @@ def _validate_resources_config(conf: Any) -> None:
             _resolve_class_symbol(class_name, class_file if isinstance(class_file, str) else None)
         except Exception as exc:
             raise ConfigValidationError(
-                f"resources.{resource_name}: unable to resolve class_name '{class_name}'"
+                f"resources.{resource_name}: unable to resolve class_name '{class_name}': {exc}"
             ) from exc
 
 

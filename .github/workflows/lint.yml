@@ -9,6 +9,14 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run of the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   ruff:
     runs-on: ubuntu-latest
@@ -30,7 +38,7 @@ jobs:
         run: python -m pip install --upgrade pip
 
       - name: Install ruff
-        run: python -m pip install ruff
+        run: python -m pip install ruff==0.17.8  # pinned: a new release can change the format
 
       - name: Run ruff lint checks
         run: ruff check .

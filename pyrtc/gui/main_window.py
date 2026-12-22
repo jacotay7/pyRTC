@@ -6,6 +6,8 @@ from collections import deque
 from html import escape
 import logging
 from pathlib import Path
+import queue
+import threading
 import time
 
 from pyrtc.qt_compat import require_qt6, unavailable_qt_class
@@ -88,7 +90,7 @@ except ImportError as exc:
 from pyrtc.logging_utils import get_logger
 from pyrtc.component_descriptors import list_component_descriptors
 
-from .manager_adapter import ManagerAdapter
+from .manager_adapter import ManagerAdapter, format_parameter_value
 from .models import GraphEdgeModel, GraphNodeModel, GraphSnapshot
 from .theme import build_main_window_stylesheet, get_theme
 
@@ -160,7 +162,7 @@ class _GuiLogHandler(logging.Handler):
     def render_html(self, theme) -> str:
         return "".join(
             _format_log_line_html(entry["text"], theme, level=entry["level"])
-            for entry in self._messages
+            for entry in list(self._messages)  # other threads log while this runs
         )
 
 
@@ -548,6 +550,10 @@ class GraphCanvas(QGraphicsView):
         self.scene.setSceneRect(self.scene.itemsBoundingRect().adjusted(-80.0, -80.0, 120.0, 120.0))
         self._persist_positions = True
 
+    def set_blink_state(self, blink_on: bool) -> None:
+        for item in self._items_by_section.values():
+            item.set_blink_state(blink_on)
+
     def _handle_item_position_changed(self, section_name: str, x: float, y: float) -> None:
         if self._persist_positions and self.position_callback is not None:
             self.position_callback(section_name, x, y)
@@ -687,6 +693,23 @@ class ComponentSettingsDialog(QDialog):
 
 
 class ManagerMainWindow(QMainWindow):
+    """Main window of the manager GUI.
+
+    Manager calls can take seconds or minutes (hard-RTC start, calibrations),
+    so they run in worker threads through :meth:`_run_in_background`. Workers
+    use only ``self.adapter``. Their results go through a queue that a timer
+    empties on the main thread, the only one that may touch a widget.
+    """
+
+    # Task kinds; at most one task of each runs at a time.
+    _SYSTEM = "system"  # changes the manager: build, start, stop, restart, ...
+    _FUNCTION = "function"  # a component method, e.g. a calibration
+    _STATUS = "status"
+    _INSPECTOR = "inspector"
+
+    # Seconds to wait for the system to close when the window closes.
+    _CLOSE_TIMEOUT = 30.0
+
     def __init__(
         self,
         *,
@@ -705,11 +728,16 @@ class ManagerMainWindow(QMainWindow):
         self.selected_section: str | None = None
         self._blink_on = False
         self._field_inputs = {}
-        self._field_types = {}
+        self._field_texts = {}
         self._function_buttons = []
         self._inspector_section: str | None = None
         self._updating_mode_selector = False
         self._last_log_html = ""
+        self._tasks: dict[str, str] = {}
+        self._task_results = queue.SimpleQueue()
+        self._status_requested = False
+        self._function_thread: threading.Thread | None = None
+        self._function_section: str | None = None
         self._gui_log_handler = _GuiLogHandler()
         get_logger().addHandler(self._gui_log_handler)
 
@@ -729,8 +757,79 @@ class ManagerMainWindow(QMainWindow):
         self.blink_timer.timeout.connect(self._toggle_blink)
         self.blink_timer.start(700)
 
+        self.task_timer = QTimer(self)
+        self.task_timer.timeout.connect(self._handle_task_results)
+        self.task_timer.start(30)
+
         if config_path:
             self.load_config(config_path, mode=mode)
+
+    def _run_in_background(
+        self, kind: str, label: str, work, done, *, error_title: str, inline: bool = False
+    ) -> bool:
+        """Call ``work()`` in a thread, then ``done(result)`` on the main thread.
+
+        Returns ``False``, without calling anything, while a task of the same
+        ``kind`` runs. ``inline`` runs a quick call at once on the main thread.
+        """
+
+        if kind in self._tasks:
+            if kind in (self._SYSTEM, self._FUNCTION):
+                self.statusBar().showMessage(f"Still busy: {self._tasks[kind]}", 3000)
+            return False
+        self._tasks[kind] = label
+
+        def _work():
+            result, error = None, None
+            try:
+                result = work()
+            except Exception as exc:
+                error = exc
+            self._task_results.put((kind, result, error, done, error_title))
+
+        if inline:
+            _work()
+            self._handle_task_results()
+            return True
+        if kind in (self._SYSTEM, self._FUNCTION):
+            self.statusBar().showMessage(f"{label} ...")
+            self._render_status()
+        thread = threading.Thread(target=_work, name=f"pyrtc-gui-{kind}", daemon=True)
+        if kind == self._FUNCTION:
+            self._function_thread = thread
+        thread.start()
+        return True
+
+    def _handle_task_results(self) -> None:
+        while True:
+            try:
+                kind, result, error, done, error_title = self._task_results.get_nowait()
+            except queue.Empty:
+                return
+            self._tasks.pop(kind, None)
+            if error is None:
+                done(result)
+                continue
+            if kind != self._STATUS:
+                self.refresh_view()
+            self._show_error(error_title, error)
+
+    def _run_system_action(self, label: str, work, message: str, *, error_title: str) -> None:
+        def _done(_result):
+            self.statusBar().showMessage(message, 3000)
+            self.refresh_view()
+            if self.selected_section and not self._edited_fields():
+                self._populate_inspector(self.selected_section)
+
+        self._run_in_background(self._SYSTEM, label, work, _done, error_title=error_title)
+
+    def _uses_rpc(self) -> bool:
+        """Whether reading or setting a live parameter goes to a child process."""
+
+        manager = self.adapter.manager
+        return bool(
+            manager is not None and manager.runtimes and self.adapter.selected_mode() == "hard-rtc"
+        )
 
     def _register_window_shortcut(self, action, shortcut) -> None:
         action.setShortcut(shortcut)
@@ -1070,14 +1169,15 @@ class ManagerMainWindow(QMainWindow):
 
     def _toggle_blink(self) -> None:
         self._blink_on = not self._blink_on
-        self.refresh_view()
+        if not self.graph_canvas.is_dragging:
+            self.graph_canvas.set_blink_state(self._blink_on)
 
     def open_config_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "Load pyrtc Config", "", "YAML Files (*.yaml *.yml)"
         )
         if path:
-            self.load_config(path, mode=self.manager_mode)
+            self.load_config(path)
 
     def load_config(self, config_path: str, *, mode: str | None = None) -> None:
         try:
@@ -1099,7 +1199,7 @@ class ManagerMainWindow(QMainWindow):
         except Exception as exc:
             self._show_error("Save failed", exc)
             return
-        self.statusBar().showMessage(f"Saved {path}", 3000)
+        self._report_saved(path)
 
     def save_config_as(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -1112,7 +1212,13 @@ class ManagerMainWindow(QMainWindow):
         except Exception as exc:
             self._show_error("Save failed", exc)
             return
-        self.statusBar().showMessage(f"Saved {saved_path}", 3000)
+        self._report_saved(saved_path)
+
+    def _report_saved(self, path: str) -> None:
+        message = f"Saved {path}"
+        if self.adapter.backup_path:
+            message += f" without its comments; original in {self.adapter.backup_path}"
+        self.statusBar().showMessage(message, 8000)
 
     def _store_component_position(self, section_name: str, x: float, y: float) -> None:
         try:
@@ -1121,61 +1227,44 @@ class ManagerMainWindow(QMainWindow):
             return
 
     def validate_config(self) -> None:
-        try:
-            self.adapter.validate()
-        except Exception as exc:
-            self._show_error("Validation failed", exc)
-            return
-        self.statusBar().showMessage("Configuration is valid", 3000)
-        self.refresh_view()
+        self._run_system_action(
+            "Validating",
+            self.adapter.validate,
+            "Configuration is valid",
+            error_title="Validation failed",
+        )
 
     def start_system(self) -> None:
-        try:
-            self.adapter.start()
-        except Exception as exc:
-            self._show_error("Start failed", exc)
-            return
-        self.statusBar().showMessage("System started", 3000)
-        self.refresh_view()
+        self._run_system_action(
+            "Starting the system", self.adapter.start, "System started", error_title="Start failed"
+        )
 
     def build_system(self) -> None:
-        try:
-            self.adapter.build()
-        except Exception as exc:
-            self._show_error("Build failed", exc)
-            return
-        self.statusBar().showMessage("System built", 3000)
-        self.refresh_view()
+        self._run_system_action(
+            "Building the system", self.adapter.build, "System built", error_title="Build failed"
+        )
 
     def stop_system(self) -> None:
-        try:
-            self.adapter.stop()
-        except Exception as exc:
-            self._show_error("Stop failed", exc)
-            return
-        self.statusBar().showMessage("System stopped", 3000)
-        self.refresh_view()
+        self._run_system_action(
+            "Stopping the system", self.adapter.stop, "System stopped", error_title="Stop failed"
+        )
 
     def reset_system(self) -> None:
-        try:
-            self.adapter.reset()
-        except Exception as exc:
-            self._show_error("Reset failed", exc)
-            return
-        self.statusBar().showMessage("System reset", 3000)
-        self.refresh_view()
+        self._run_system_action(
+            "Resetting the system", self.adapter.reset, "System reset", error_title="Reset failed"
+        )
 
     def restart_selected_component(self) -> None:
-        if not self.selected_section:
+        section_name = self.selected_section
+        if not section_name:
             self.statusBar().showMessage("Select a component first", 2500)
             return
-        try:
-            self.adapter.restart_component(self.selected_section)
-        except Exception as exc:
-            self._show_error("Component restart failed", exc)
-            return
-        self.statusBar().showMessage(f"Restarted {self.selected_section}", 3000)
-        self.refresh_view()
+        self._run_system_action(
+            f"Restarting {section_name}",
+            lambda: self.adapter.restart_component(section_name),
+            f"Restarted {section_name}",
+            error_title="Component restart failed",
+        )
 
     def _handle_node_action(self, action: str, section_name: str) -> None:
         if self.build_mode:
@@ -1183,20 +1272,22 @@ class ManagerMainWindow(QMainWindow):
             return
         self.selected_section = section_name
         if action == "start":
-            try:
-                self.adapter.start_component(section_name)
-            except Exception as exc:
-                self._show_error("Component start failed", exc)
+            if self._FUNCTION in self._tasks:
+                self.statusBar().showMessage(f"Still busy: {self._tasks[self._FUNCTION]}", 3000)
                 return
-            self.statusBar().showMessage(f"Started {section_name}", 3000)
+            self._run_system_action(
+                f"Starting {section_name}",
+                lambda: self.adapter.start_component(section_name),
+                f"Started {section_name}",
+                error_title="Component start failed",
+            )
         elif action == "stop":
-            try:
-                self.adapter.stop_component(section_name)
-            except Exception as exc:
-                self._show_error("Component stop failed", exc)
-                return
-            self.statusBar().showMessage(f"Stopped {section_name}", 3000)
-        self.refresh_view()
+            self._run_system_action(
+                f"Stopping {section_name}",
+                lambda: self.adapter.stop_component(section_name),
+                f"Stopped {section_name}",
+                error_title="Component stop failed",
+            )
 
     def launch_viewer(self) -> None:
         try:
@@ -1207,20 +1298,49 @@ class ManagerMainWindow(QMainWindow):
         self.statusBar().showMessage("Viewer launched", 3000)
 
     def refresh_view(self) -> None:
+        """Redraw from the last known status and ask for a new one."""
+
+        self._render_status()
+        self._request_status()
+
+    def _request_status(self) -> None:
+        # A system action holds the manager's lock, and refreshes when done.
+        if not self.adapter.is_loaded() or self._SYSTEM in self._tasks:
+            return
+        if self._STATUS in self._tasks:
+            self._status_requested = True
+            return
+        self._status_requested = False
+
+        def _work():
+            try:
+                return self.adapter.status()
+            except Exception:
+                return self.adapter.refresh()
+
+        def _done(_status):
+            self._render_status()
+            if self._status_requested:
+                self._request_status()
+
+        self._run_in_background(
+            self._STATUS, "Reading status", _work, _done, error_title="Status refresh failed"
+        )
+
+    def _task_text(self) -> str:
+        labels = [
+            self._tasks[kind] for kind in (self._SYSTEM, self._FUNCTION) if kind in self._tasks
+        ]
+        return f"  [{', '.join(labels)} ...]" if labels else ""
+
+    def _render_status(self) -> None:
         if not self.adapter.is_loaded():
             return
-        try:
-            status = self.adapter.status()
-        except Exception:
-            try:
-                status = self.adapter.refresh()
-            except Exception as exc:
-                self._show_error("Status refresh failed", exc)
-                return
+        status = self.adapter._last_status or {}
         self._update_action_states(status)
         if self.graph_canvas.is_dragging:
             self.summary_label.setText(
-                f"state={status.get('state', '-')}  mode={status.get('mode', '-')}  config={self.adapter.config_path or '-'}"
+                f"state={status.get('state', '-')}  mode={status.get('mode', '-')}  config={self.adapter.config_path or '-'}{self._task_text()}"
             )
             self._refresh_logs()
             return
@@ -1228,7 +1348,7 @@ class ManagerMainWindow(QMainWindow):
             status, runtime_controls_enabled=not self.build_mode
         )
         self.summary_label.setText(
-            f"state={snapshot.state}  mode={snapshot.mode}  config={snapshot.config_path or '-'}"
+            f"state={snapshot.state}  mode={snapshot.mode}  config={snapshot.config_path or '-'}{self._task_text()}"
         )
         self._populate_component_list(snapshot)
         self.graph_canvas.rebuild(snapshot, get_theme(self.theme_name), blink_on=self._blink_on)
@@ -1243,16 +1363,23 @@ class ManagerMainWindow(QMainWindow):
         is_built = state == "built"
         runtime_sections = set() if status is None else set(status.get("components", {}))
 
-        self.validate_action.setEnabled(is_loaded and not is_running and not is_built)
+        # Stop stays available while a component function (a calibration) runs.
+        idle = self._SYSTEM not in self._tasks
+        free = idle and self._FUNCTION not in self._tasks
+
+        self.load_action.setEnabled(free)
+        self.build_mode_action.setEnabled(free)
+        self.validate_action.setEnabled(free and is_loaded and not is_running and not is_built)
         self.build_action.setEnabled(
-            is_loaded and not is_running and not is_built and not self.build_mode
+            free and is_loaded and not is_running and not is_built and not self.build_mode
         )
-        self.start_action.setEnabled(is_loaded and is_built and not self.build_mode)
-        self.stop_action.setEnabled(is_running and not self.build_mode)
-        self.reset_action.setEnabled(is_running and not self.build_mode)
+        self.start_action.setEnabled(free and is_loaded and is_built and not self.build_mode)
+        self.stop_action.setEnabled(idle and is_running and not self.build_mode)
+        self.reset_action.setEnabled(free and is_running and not self.build_mode)
         self.refresh_action.setEnabled(is_running)
         self.restart_action.setEnabled(
-            is_running
+            free
+            and is_running
             and not self.build_mode
             and bool(self.selected_section)
             and self.selected_section in runtime_sections
@@ -1260,7 +1387,7 @@ class ManagerMainWindow(QMainWindow):
         self.viewer_action.setEnabled(True)
         self.save_action.setEnabled(is_loaded)
         self.save_as_action.setEnabled(is_loaded)
-        build_enabled = is_loaded and self.build_mode
+        build_enabled = free and is_loaded and self.build_mode
         self.add_component_action.setEnabled(build_enabled)
         self.import_component_action.setEnabled(build_enabled)
         self.import_component_file_action.setEnabled(build_enabled)
@@ -1269,11 +1396,13 @@ class ManagerMainWindow(QMainWindow):
         self.remove_connection_action.setEnabled(
             build_enabled and bool(self.adapter.connection_names())
         )
-        mode_enabled = not self.build_mode and not is_running and not is_built
+        mode_enabled = free and not self.build_mode and not is_running and not is_built
         self.soft_mode_action.setEnabled(mode_enabled)
         self.hard_mode_action.setEnabled(mode_enabled)
         if hasattr(self, "mode_selector"):
             self.mode_selector.setEnabled(mode_enabled)
+        for button, available in self._function_buttons:
+            button.setEnabled(available and free and not self.build_mode)
 
     def _populate_component_list(self, snapshot: GraphSnapshot) -> None:
         selected = self.selected_section
@@ -1327,7 +1456,7 @@ class ManagerMainWindow(QMainWindow):
         while self.form_layout.rowCount():
             self.form_layout.removeRow(0)
         self._field_inputs = {}
-        self._field_types = {}
+        self._field_texts = {}
 
     def _clear_function_buttons(self) -> None:
         while self.functions_layout.count():
@@ -1349,23 +1478,47 @@ class ManagerMainWindow(QMainWindow):
         self.inspector_title.setText(f"Inspector: {section_name}")
         self.inspector_empty_state.setVisible(False)
         self.inspector_tabs.setVisible(True)
-        try:
-            rows = self.adapter.get_component_parameters(section_name)
-            functions = self.adapter.get_component_functions(section_name)
-            cached_status = self.adapter._last_status or {}
-            status = cached_status.get("components", {}).get(section_name, {})
-        except Exception as exc:
-            self.inspector_status.setText(str(exc))
+
+        def _work():
+            try:
+                rows = self.adapter.get_component_parameters(section_name)
+                return section_name, rows, self.adapter.get_component_functions(section_name), None
+            except Exception as exc:
+                return section_name, [], [], exc
+
+        # When a read is already running, its result handler starts this one.
+        self._run_in_background(
+            self._INSPECTOR,
+            f"Reading {section_name}",
+            _work,
+            self._fill_inspector,
+            error_title="Inspector refresh failed",
+            inline=not self._uses_rpc(),
+        )
+
+    def _fill_inspector(self, result) -> None:
+        section_name, rows, functions, error = result
+        if self._inspector_section != section_name:
+            if self._inspector_section is not None:
+                self._populate_inspector(self._inspector_section)
             return
+        self._clear_form()
+        self._clear_function_buttons()
+        if error is not None:
+            self.inspector_status.setText(str(error))
+            return
+        cached_status = self.adapter._last_status or {}
+        status = cached_status.get("components", {}).get(section_name, {})
         self.inspector_status.setText(
             f"state={status.get('state', '-')}  mode={status.get('mode', '-')}  restart={status.get('restart_policy', '-')}"
         )
         for row in rows:
-            editor = QLineEdit("" if row["value"] is None else str(row["value"]))
+            text = format_parameter_value(row["value"])
+            editor = QLineEdit(text)
             editor.setToolTip(row["description"])
             self.form_layout.addRow(f"{row['name']} ({row['type']})", editor)
             self._field_inputs[row["name"]] = editor
-            self._field_types[row["name"]] = row["type"]
+            self._field_texts[row["name"]] = text
 
         self.functions_empty_state.setVisible(not functions)
         self.inspector_tabs.setTabEnabled(0, True)
@@ -1374,14 +1527,20 @@ class ManagerMainWindow(QMainWindow):
             for function in functions:
                 button = QPushButton(function["name"])
                 button.setToolTip(function["description"])
-                button.setEnabled(bool(function["enabled"]) and not self.build_mode)
+                available = bool(function["enabled"])
+                button.setEnabled(
+                    available
+                    and not self.build_mode
+                    and self._SYSTEM not in self._tasks
+                    and self._FUNCTION not in self._tasks
+                )
                 button.clicked.connect(
                     lambda _checked=False, name=function["name"], section=section_name: (
                         self._run_component_function(section, name)
                     )
                 )
                 self.functions_layout.addWidget(button)
-                self._function_buttons.append(button)
+                self._function_buttons.append((button, available))
         else:
             self.inspector_tabs.setTabEnabled(1, False)
             if self.inspector_tabs.currentIndex() == 1:
@@ -1389,38 +1548,69 @@ class ManagerMainWindow(QMainWindow):
 
     def _refresh_selected_component(self) -> None:
         if self.selected_section:
-            try:
-                self.adapter.refresh()
-            except Exception as exc:
-                self._show_error("Inspector refresh failed", exc)
-                return
-            self._populate_inspector(self.selected_section)
+            self._run_system_action(
+                "Checking the components",
+                self.adapter.refresh,
+                "Status refreshed",
+                error_title="Inspector refresh failed",
+            )
+
+    def _edited_fields(self) -> dict[str, str]:
+        return {
+            name: editor.text()
+            for name, editor in self._field_inputs.items()
+            if editor.text() != self._field_texts[name]
+        }
 
     def _apply_selected_component(self) -> None:
         if not self.selected_section:
             return
-        try:
-            for name, editor in self._field_inputs.items():
-                self.adapter.set_parameter(self.selected_section, name, editor.text())
-        except Exception as exc:
-            self._show_error("Parameter update failed", exc)
+        edited = self._edited_fields()
+        if not edited:
+            self.statusBar().showMessage("No changes to apply", 3000)
             return
-        self.statusBar().showMessage(f"Updated {self.selected_section}", 3000)
-        self._populate_inspector(self.selected_section)
-        self.refresh_view()
+        section_name = self.selected_section
+
+        def _done(_result):
+            self.statusBar().showMessage(f"Updated {section_name}", 3000)
+            if self.selected_section == section_name:
+                self._populate_inspector(section_name)
+            self.refresh_view()
+
+        self._run_in_background(
+            self._SYSTEM,
+            f"Updating {section_name}",
+            lambda: self.adapter.set_parameters(section_name, edited),
+            _done,
+            error_title="Parameter update failed",
+            inline=not self._uses_rpc(),
+        )
 
     def _run_component_function(self, section_name: str, function_name: str) -> None:
         if self.build_mode:
             self.statusBar().showMessage("Disable build mode to run component functions", 3000)
             return
-        try:
-            self.adapter.run_component_function(section_name, function_name)
-        except Exception as exc:
-            self._show_error(f"Function '{function_name}' failed", exc)
+        if self._SYSTEM in self._tasks:
+            self.statusBar().showMessage(f"Still busy: {self._tasks[self._SYSTEM]}", 3000)
             return
-        self.statusBar().showMessage(f"Ran {section_name}.{function_name}()", 3000)
-        self.refresh_view()
-        self._populate_inspector(section_name)
+
+        def _done(_result):
+            self.statusBar().showMessage(f"Ran {section_name}.{function_name}()", 3000)
+            self.refresh_view()
+            if self.selected_section == section_name:
+                self._populate_inspector(section_name)
+
+        if self._FUNCTION not in self._tasks:
+            self._function_section = section_name
+        self._run_in_background(
+            self._FUNCTION,
+            f"Running {section_name}.{function_name}()",
+            lambda: self.adapter.run_component_function(section_name, function_name),
+            _done,
+            error_title=f"Function '{function_name}' failed",
+            # Plots open matplotlib windows, which need the main thread.
+            inline=function_name.startswith("plot") and not self._uses_rpc(),
+        )
 
     def _create_component_with_dialog(
         self,
@@ -1640,13 +1830,45 @@ class ManagerMainWindow(QMainWindow):
             scrollbar = self.log_output.verticalScrollBar()
             scrollbar.setValue(scrollbar.maximum())
 
+    def _end_running_function(self) -> bool:
+        """End a calibration running in a worker thread; return whether none is left.
+
+        Closing the component's streams while the calibration writes to one
+        can crash the process, so it must end first. Its next read raises once
+        ``alive`` is false.
+        """
+
+        thread = self._function_thread
+        if thread is None or not thread.is_alive():
+            return True
+        component = self.adapter.manager.get_component(self._function_section)
+        if hasattr(component, "alive"):
+            component.alive = False
+            thread.join(self._CLOSE_TIMEOUT / 2)
+            return not thread.is_alive()
+        return True  # a hard-RTC child holds its own streams
+
     def closeEvent(self, event):
         # Release the running system (threads, stream handles, hard-RTC
-        # children) instead of leaving it to process exit.
-        try:
-            self.adapter.close()
-        except Exception:
-            logger.exception("Failed to close the RTC manager on exit")
+        # children) instead of leaving it to process exit. This waits for a
+        # running start or stop, which may never return, so not for ever.
+        for timer in (self.refresh_timer, self.blink_timer, self.task_timer):
+            timer.stop()
+
+        def _close():
+            try:
+                if self._end_running_function():
+                    self.adapter.close()
+                else:
+                    self.adapter.stop()
+            except Exception:
+                logger.exception("Failed to close the RTC manager on exit")
+
+        closer = threading.Thread(target=_close, name="pyrtc-gui-close", daemon=True)
+        closer.start()
+        closer.join(self._CLOSE_TIMEOUT)
+        if closer.is_alive():
+            logger.error("The RTC manager did not close in %.0f s", self._CLOSE_TIMEOUT)
         try:
             get_logger().removeHandler(self._gui_log_handler)
         except Exception:
@@ -1654,7 +1876,7 @@ class ManagerMainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _show_error(self, title: str, exc: Exception) -> None:
-        logger.exception("%s", title)
+        logger.error("%s", title, exc_info=exc)
         QMessageBox.critical(self, title, str(exc))
         self.statusBar().showMessage(f"{title}: {exc}", 5000)
 
