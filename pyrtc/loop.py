@@ -168,20 +168,6 @@ def pseudo_open_loop_slopes(slopes, f_im, correction):
     return slopes - np.dot(f_im, correction)
 
 
-@jit(nopython=True, nogil=True, cache=True, fastmath=True)
-def update_correction(
-    correction=np.array([], dtype=np.float32),
-    g_cm=np.array([[]], dtype=np.float32),
-    slopes=np.array([], dtype=np.float32),
-):
-    """Update an existing correction using a pre-scaled control matrix."""
-
-    return correction - np.dot(g_cm, slopes)
-
-
-# @jit(nopython=True)
-
-
 class Loop(Component):
     """
     Real-time controller that closes the adaptive optics loop.
@@ -325,8 +311,6 @@ class Loop(Component):
         Gain for the integrator.
     leaky_gain : float
         Leaky integrator gain.
-    perturb_amp : float
-        Perturbation amplitude.
     hardware_delay : float
         Delay for the hardware.
     poke_amp : float
@@ -513,7 +497,6 @@ class Loop(Component):
             self.num_dropped_modes = set_from_config(self.conf, "num_dropped_modes", 0)
             self.num_active_modes = self.num_modes - self.num_dropped_modes
             self.flat = np.zeros(self.num_modes, dtype=self.wfc_dtype)
-            self.null_correction = np.zeros_like(self.flat)
             self._correction_buffer = np.zeros_like(self.flat)
 
             self.im = np.zeros((self.signal_size, self.num_modes), dtype=self.signal_dtype)
@@ -527,7 +510,6 @@ class Loop(Component):
             self.gain = set_from_config(self.conf, "gain", 0.1)
             self.leaky_gain = set_from_config(self.conf, "leaky_gain", 0.0)
             self.configure_predictor(set_from_config(self.conf, "predictor", None))
-            self.perturb_amp = 0
             self.hardware_delay = set_from_config(self.conf, "hardware_delay", 0.0)
             self.poke_amp = set_from_config(self.conf, "poke_amp", 1e-2)
             self.num_iters_im = set_from_config(self.conf, "num_iters_im", 100)
@@ -726,24 +708,6 @@ class Loop(Component):
             component_logger.info("Set loop gain to %s", gain)
         except Exception:
             component_logger.exception("Failed to set loop gain to %s", gain)
-            raise
-        return
-
-    def set_peturb_amp(self, amp):
-        """
-        Set the perturbation amplitude.
-
-        Parameters
-        ----------
-        amp : float
-            Amplitude to set.
-        """
-        component_logger = getattr(self, "logger", logger)
-        try:
-            self.perturb_amp = amp
-            component_logger.info("Set perturbation amplitude to %s", amp)
-        except Exception:
-            component_logger.exception("Failed to set perturbation amplitude to %s", amp)
             raise
         return
 
@@ -1019,9 +983,6 @@ class Loop(Component):
         # Get a correction to set the shape
         correction = self.flat.copy()
         correction = correction.reshape(correction.size, 1)
-
-        # Have a history of corrections
-        # corrections = np.zeros((1+self.delay, *correction.shape), dtype=correction.dtype)
 
         # Get an initial slope reading to set shapes
         slopes = self.null_signal.copy()
@@ -1473,7 +1434,6 @@ class Loop(Component):
             raise
         return
 
-    # @jit(nopython=True)
     def update_correction_pol(
         self, correction=np.array([], dtype=np.float32), slopes=np.array([], dtype=np.float32)
     ):
@@ -1493,7 +1453,6 @@ class Loop(Component):
             Updated correction vector.
         """
         # Compute POL Slopes s_{POL} = s_{RES} + im*c_{n-1}
-        # print(f'slopes: {slopes.shape}, im: {self.im.shape}, corr: {correction.shape}')
         s_pol = slopes - self.f_im @ correction
 
         # Update Command Vector c_n = g*CM*s_{POL} + (1 − g) c_{n-1}  https://arxiv.org/pdf/1903.12124.pdf Eq 3
@@ -1743,7 +1702,6 @@ class Loop(Component):
         if residual_slopes is None:
             return
         current_correction = self.read_stream("wfc", block=False, out=self._wfc_buffer)
-        # print(f'slopes: {residual_slopes.shape}, im: {self.im.shape}, corr: {current_correction.shape}')
 
         new_correction = self.update_correction_pol(
             correction=current_correction, slopes=residual_slopes

@@ -209,50 +209,6 @@ class _PywfsCudaGraph:
 
 
 """
-Optimized for best performance with numpy only
-All memory is preallocated.
-"""
-
-
-def compute_slopes_pywfs_optim_numpy(
-    image: np.ndarray,
-    p1_mask: np.ndarray,
-    p2_mask: np.ndarray,
-    p3_mask: np.ndarray,
-    p4_mask: np.ndarray,
-    p1: np.ndarray,
-    p2: np.ndarray,
-    p3: np.ndarray,
-    p4: np.ndarray,
-    tmp1: np.ndarray,
-    tmp2: np.ndarray,
-    num_pixels_in_pupils: int,
-    slopes: np.ndarray,
-    ref_slopes: np.ndarray,
-):
-    # Mask Pupils out of image and convert to floats
-    p1 = image[p1_mask].astype(np.float32)
-    p2 = image[p2_mask].astype(np.float32)
-    p3 = image[p3_mask].astype(np.float32)
-    p4 = image[p4_mask].astype(np.float32)
-    # Sum Pupils, Saving partial sums to avoid recomputing later
-    tmp1 = np.add(p1, p2)
-    tmp2 = np.add(p3, p4)
-    # Compute X slopes
-    slopes[:num_pixels_in_pupils] = np.subtract(tmp1, tmp2)
-    # Compute Y slopes
-    slopes[num_pixels_in_pupils:] = np.subtract(np.add(p1, p3), np.add(p2, p4))
-    # Normalize slopes only when there is measurable pupil flux.
-    mean_value = np.mean(np.add(tmp1, tmp2))
-    if np.abs(mean_value) <= PYWFS_NORMALIZATION_EPS:
-        slopes.fill(0.0)
-        return slopes
-    slopes = np.divide(slopes, mean_value)
-    # Subtract reference slopes
-    return slopes - ref_slopes
-
-
-"""
 Optimized for best performance.
 Works very well with numba JIT compilation.
 Performed better compared to a numpy only implementation
@@ -487,55 +443,6 @@ def compute_slopes_shwfs_optim_numba(
                     weight_y / norm - unaberrated_slopes[i + num_regions, j]
                 )
 
-    return slopes
-
-
-"""
-Optimized for best performance with numpy only.
-Does not allow for non-integer spacing.
-"""
-
-
-def compute_slopes_shwfs_optim_numpy(
-    image: np.ndarray,
-    slopes: np.ndarray,
-    unaberrated_slopes: np.ndarray,
-    threshold: float,
-    spacing: int,
-    xvals: np.array,
-):
-
-    # Only works for integer spacings
-    spacing = int(spacing)
-
-    # Convert the image to floats and threshold in one operation
-    image = np.where(image > threshold, image.astype(np.float32), 0.0)
-
-    # Reshape the image into blocks of size spacing X spacing
-    reshaped_image = image.reshape(
-        image.shape[0] // spacing, spacing, image.shape[1] // spacing, spacing
-    )
-
-    # Compute the sum of pixel values in each MxM region
-    region_sums = np.sum(reshaped_image, axis=(1, 3))
-
-    # Precompute the dot products instead of tensordot (which is more general but slower)
-    weighted_sum_x = np.einsum("ijkl,jl->ik", reshaped_image, xvals)
-    weighted_sum_y = np.einsum("ijkl,jl->ik", reshaped_image, xvals.T)
-
-    # Get mask for non-zero value sums
-    mask = region_sums > 0.0
-
-    # Compute the centroids directly on the valid regions
-    valid_region_sums = region_sums[mask]
-    slopes[: slopes.shape[1]][mask] = (
-        weighted_sum_x[mask] / valid_region_sums - unaberrated_slopes[: slopes.shape[1]][mask]
-    )
-    slopes[slopes.shape[1] :][mask] = (
-        weighted_sum_y[mask] / valid_region_sums - unaberrated_slopes[slopes.shape[1] :][mask]
-    )
-
-    # Return the difference with reference slopes
     return slopes
 
 
