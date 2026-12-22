@@ -732,7 +732,8 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
             ConfigFieldDescriptor(
                 "im_method",
                 "str",
-                "Interaction-matrix calibration method ('push-pull', 'hadamard' or 'docrime').",
+                "Interaction-matrix calibration method ('push-pull', 'hadamard', "
+                "'docrime' or 'cacofoni').",
                 default="push-pull",
                 choices=Loop.SUPPORTED_IM_METHODS,
                 case_sensitive=False,
@@ -756,6 +757,41 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 "Seconds allowed for the round-trip check and for each calibration frame.",
                 default=30.0,
                 minimum=0.0,
+            ),
+            ConfigFieldDescriptor(
+                "im_min_frequency",
+                "float | None",
+                "Lowest CACOFONI modulation frequency in Hz; unset means 10 cycles per record.",
+                default=None,
+                minimum=0.0,
+            ),
+            ConfigFieldDescriptor(
+                "im_max_frequency",
+                "float | None",
+                "Highest CACOFONI modulation frequency in Hz; unset means 0.7 of Nyquist.",
+                default=None,
+                minimum=0.0,
+            ),
+            ConfigFieldDescriptor(
+                "im_frequency_spacing",
+                "int",
+                "CACOFONI frequency spacing in cycles per record.",
+                default=2,
+                minimum=1,
+            ),
+            ConfigFieldDescriptor(
+                "im_closed_loop_gain",
+                "float",
+                "Integrator gain that keeps the loop closed during CACOFONI; 0 is open loop.",
+                default=0.0,
+                minimum=0.0,
+            ),
+            ConfigFieldDescriptor(
+                "im_transfer_function",
+                "list | str | None",
+                "CACOFONI transfer function: rows of (Hz, amplitude, phase in rad) or a .npy "
+                "file; unset fits a pure delay.",
+                default=None,
             ),
             ConfigFieldDescriptor(
                 "predictor",

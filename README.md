@@ -136,7 +136,7 @@ The project is designed for:
 - Hard-RTC mode for process-isolated hardware integration via shared memory and launcher utilities
 - Control:
   - modal bases from [aobasis](https://github.com/jacotay7/aobasis) (KL, Zernike, Fourier, zonal, Hadamard);
-  - push-pull, Hadamard and DOCRIME interaction matrices;
+  - push-pull, Hadamard, DOCRIME and CACOFONI (on-sky) interaction matrices;
   - integrator, leaky, PID and POL controllers;
   - per-mode gains with an optimizer;
   - pluggable predictive control (modal LQG, least squares);

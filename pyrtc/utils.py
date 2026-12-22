@@ -120,11 +120,16 @@ def validate_loop_config(conf: Any) -> None:
 
     if "im_method" in conf:
         value = conf["im_method"]
-        supported = ("push-pull", "hadamard", "docrime")  # Loop.SUPPORTED_IM_METHODS
+        supported = ("push-pull", "hadamard", "docrime", "cacofoni")  # Loop.SUPPORTED_IM_METHODS
         if not isinstance(value, str) or value.lower() not in supported:
             raise ConfigValidationError(
                 f"{component}: 'im_method' must be one of {list(supported)}, got {value!r}"
             )
+    _validate_optional_numeric(conf, "im_frequency_spacing", component, minimum=1)
+    _validate_optional_numeric(conf, "im_closed_loop_gain", component, minimum=0)
+    for key in ("im_min_frequency", "im_max_frequency"):
+        if conf.get(key) is not None:
+            _validate_optional_numeric(conf, key, component, minimum=0)
     if "im_round_trip_check" in conf and not isinstance(conf["im_round_trip_check"], bool):
         raise ConfigValidationError(f"{component}: 'im_round_trip_check' must be a boolean")
 

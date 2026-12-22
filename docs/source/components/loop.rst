@@ -90,6 +90,8 @@ Interaction-Matrix Calibration
 
 - ``push-pull`` (default): each mode is poked to ``+poke_amp`` and
   ``-poke_amp`` in turn.
+- ``cacofoni``: every mode is modulated at once at its own frequency, for
+  calibration on sky (see `CACOFONI`_ below).
 - ``hadamard``: all modes are poked at once with ``+/-poke_amp`` Hadamard
   patterns and the IM is demultiplexed. For the same number of frames, white
   sensor noise in the IM drops by about ``sqrt(num_modes)``.
@@ -161,6 +163,65 @@ raise an alert while they last.
 number of stale episodes, and human-readable ``alerts``. The manager includes
 it as ``safety`` in each component's status (soft and hard RTC), and the
 manager GUI shows alerts on the component's graph node.
+
+CACOFONI
+--------
+
+Adaptive secondary mirrors often have no focus for a calibration source, so
+their interaction matrix must be measured through the turbulence. CACOFONI
+(`Zhang et al., AJ 172, 304 <https://doi.org/10.3847/1538-3881/aeb01c>`_)
+drives every mode with a sinusoid at its own frequency and demodulates the
+signal at each one. Turbulence only counts in the narrow band around each
+frequency, and the mirror may be slow compared to a frame.
+
+.. code-block:: yaml
+
+  loop:
+    im_method: cacofoni
+    poke_amp: 0.05            # modulation amplitude of each mode
+    num_iters_im: 27000       # frames to record: 27 s at 1 kHz
+    im_min_frequency: 5.0     # Hz; keep it above most of the turbulence
+
+The modes sit ``im_frequency_spacing`` (default 2) cycles per record apart,
+starting at ``im_min_frequency``. If they do not fit below
+``im_max_frequency`` (default 0.7 of Nyquist), calibration stops with an error
+that says how many frames are needed. More frames give a tighter comb and less
+noise; the paper finds little gain beyond 30 to 60 s.
+
+A typical on-sky sequence starts with a small modulation in open loop, then
+repeats at low gain in closed loop, where less turbulence is left and the
+modulation can be larger:
+
+.. code-block:: python
+
+  loop.stop()
+  loop.measure_transfer_function(mode=48)  # only for a slow corrector
+  loop.compute_im()                        # open loop
+
+  loop.im_closed_loop_gain = 0.05          # stay closed on the matrix just measured
+  loop.poke_amp *= 2
+  loop.compute_im()
+
+  loop.start()
+
+*Latency* is fitted to the data, so it needs no setting. The fit assumes a
+total lag below about 160 degrees at the middle of the comb; beyond that every
+sign of the matrix would flip, so lower the frequencies for a system that lags
+more. *Amplitude* loss cannot be fitted. When the mirror no longer follows the
+modulation fully, the matrix comes out too small unless
+``im_transfer_function`` corrects it. ``measure_transfer_function()`` measures
+and sets it by driving one mode at many frequencies; pass ``filename`` to save
+the table for the config.
+
+``loop.last_cacofoni.quality`` compares the real and imaginary response of each
+mode. The imaginary part should be zero, so values near 1 mean noise or
+uncorrected phase; the loop warns below 3. With a modal basis, use modes that
+the mirror can really make: the paper found that a single one it could not
+form (spherical aberration on three rings of actuators) spoiled the
+demodulation.
+
+``examples/synthetic_shwfs/cacofoni_asm_example.py`` runs the whole sequence on
+a simulated slow mirror.
 
 Modal Gains
 -----------

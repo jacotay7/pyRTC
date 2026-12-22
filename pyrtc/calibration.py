@@ -1,4 +1,4 @@
-"""Versioned calibration files and the migration of pyrtc 1.x calibrations.
+"""Calibration files, the migration of pyrtc 1.x calibrations, and CACOFONI.
 
 pyrtc 2.0 changed two conventions that saved calibrations depend on:
 
@@ -40,6 +40,39 @@ says how the file was made:
 Every conversion here is exact. The one case that is not, a WCoG reference
 taken without a reference image (its Gaussian weight moved by half a pixel
 with #163), is refused. See the "Migrating to pyrtc 2.0" docs page.
+
+The ``cacofoni_*`` functions are the CACOFONI calibration method.
+CACOFONI (Cosine Amplitude Calibration Organized in Frequency for On-sky
+Nimble Interaction-matrix; Zhang, Lai, Chun, Peck & Lee, AJ 172, 304,
+doi:10.3847/1538-3881/aeb01c) measures an interaction matrix on sky, for
+systems such as convex adaptive secondary mirrors (ASMs) that have no focus for
+a calibration source. Every actuator or mode ``k`` is driven at once with its
+own sinusoid ``c_k(t) = a_k cos(2 pi nu_k t + psi_k)``, and column ``k`` of the
+interaction matrix is read from the wavefront-sensor telemetry at ``nu_k``:
+
+    ``D[:, k] = Re{ m(nu_k) / (c_k(nu_k) H(nu_k)) }``     (their Eqs. 12-13)
+
+``m`` and ``c`` are Fourier transforms of the measured signal and the commands,
+and ``H`` is the open-loop transfer function of the system (latency, actuator
+dynamics). Turbulence only matters in the narrow band around each ``nu_k``.
+
+The functions hold the algorithm as plain numpy;
+:meth:`pyrtc.loop.Loop.cacofoni_im` runs it on a live system. Frequencies here
+are in cycles per frame unless a name says ``hz``. Three choices go beyond the
+paper:
+
+- Frequencies sit on the Fourier grid of the record (whole cycles), so the
+  sinusoids are exactly orthogonal, and a Hann window keeps slow turbulence
+  from leaking into the comb.
+- Commands are demodulated as a full modes x frequencies matrix, which is
+  inverted. With independent commands (open loop) that matrix is diagonal and
+  the result is the equation above. In closed loop it also removes the
+  controller's response to the modulation, which appears on every mode.
+- Without a measured ``H``, its phase is estimated from the data: an
+  interaction matrix is real, so the delay that makes the response real is the
+  system's lag (:func:`cacofoni_delay`). The amplitude of ``H`` cannot be found
+  this way. Keep the comb where the corrector responds fully, or measure ``H``
+  (:func:`cacofoni_transfer`).
 """
 
 from __future__ import annotations
@@ -51,6 +84,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
+from scipy.optimize import minimize_scalar
 
 CALIBRATION_FORMAT = 2
 """Current calibration format: ``[y, x]`` image arrays, pixel-centred SHWFS coordinates."""
@@ -551,3 +585,280 @@ def migrate_calibration_file(
         legacy_calibration=frame,
         wfs_type=wfs_type,
     )
+
+
+# Highest usable comb frequency as a fraction of Nyquist (section 4.2 of the paper).
+CACOFONI_MAX_NYQUIST_FRACTION = 0.7
+# Fewest cycles per record for the slowest mode, when no minimum frequency is set.
+CACOFONI_MIN_CYCLES = 10
+
+
+@dataclass(frozen=True)
+class CacofoniResult:
+    """Interaction matrix and diagnostics returned by :func:`cacofoni_demodulate`."""
+
+    im: np.ndarray
+    """Interaction matrix, ``(signal_size, num_modes)``."""
+    frequencies: np.ndarray
+    """Modulation frequency of each mode, in cycles per frame."""
+    delay_frames: float | None
+    """Fitted lag in frames; ``None`` when a transfer function was given."""
+    quality: np.ndarray
+    """Per mode, rms of the real over rms of the imaginary response.
+
+    The true response is real once ``H`` is removed, so the imaginary part
+    measures noise, turbulence and uncorrected phase in that mode's channel.
+    """
+
+
+def cacofoni_frequencies(
+    num_modes: int,
+    num_frames: int,
+    *,
+    min_frequency: float | None = None,
+    max_frequency: float | None = None,
+    spacing_bins: int = 2,
+) -> np.ndarray:
+    """Assign each mode a frequency (cycles per frame) with whole cycles per record.
+
+    Neighbouring frequencies are ``spacing_bins / num_frames`` apart. One bin
+    is twice the theoretical limit, the practical minimum found in the paper;
+    two or more allow the Hann window. As in the paper, even modes go up in
+    frequency and odd modes come down, so neighbouring modes are far apart.
+
+    Raises ``ValueError``, naming the number of frames needed, when the comb
+    does not fit below ``max_frequency`` (default 0.7 of Nyquist).
+    """
+
+    num_modes, num_frames, spacing_bins = int(num_modes), int(num_frames), int(spacing_bins)
+    if num_modes < 1 or num_frames < 1:
+        raise ValueError("num_modes and num_frames must be positive")
+    if spacing_bins < 1:
+        raise ValueError("spacing_bins must be >= 1")
+    if min_frequency is not None and min_frequency <= 0:
+        raise ValueError("the minimum modulation frequency must be positive")
+    limit = 0.5 * CACOFONI_MAX_NYQUIST_FRACTION if max_frequency is None else float(max_frequency)
+    if not 0 < limit < 0.5:
+        raise ValueError("the maximum modulation frequency must be between 0 and Nyquist")
+
+    width = spacing_bins * (num_modes - 1)
+    if min_frequency is None:
+        first = CACOFONI_MIN_CYCLES
+        needed = (first + width) / limit
+    else:
+        first = max(1, int(np.ceil(min_frequency * num_frames - 1e-9)))
+        needed = (width + 1) / (limit - min_frequency) if limit > min_frequency else np.inf
+    if (first + width) / num_frames > limit * (1 + 1e-12):
+        hint = (
+            f"use at least {int(np.ceil(needed))} frames"
+            if np.isfinite(needed)
+            else "raise the maximum frequency"
+        )
+        raise ValueError(
+            f"{num_modes} modes do not fit in {num_frames} frames below "
+            f"{limit:.3g} cycles/frame; {hint}"
+        )
+    order = np.concatenate([np.arange(0, num_modes, 2), np.arange(1, num_modes, 2)[::-1]])
+    cycles = np.empty(num_modes)
+    cycles[order] = first + spacing_bins * np.arange(num_modes)
+    return cycles / num_frames
+
+
+def cacofoni_band_frequencies(
+    num_tones: int,
+    num_frames: int,
+    *,
+    min_frequency: float | None = None,
+    max_frequency: float | None = None,
+) -> np.ndarray:
+    """Return ascending whole-cycle frequencies spread evenly over a band.
+
+    Used to measure a transfer function. The band defaults to that of
+    :func:`cacofoni_frequencies`.
+    """
+
+    first = CACOFONI_MIN_CYCLES if min_frequency is None else np.ceil(min_frequency * num_frames)
+    limit = 0.5 * CACOFONI_MAX_NYQUIST_FRACTION if max_frequency is None else float(max_frequency)
+    cycles = np.floor(np.linspace(max(first, 1), limit * num_frames, int(num_tones)))
+    if num_tones < 2 or not limit < 0.5 or np.min(np.diff(cycles)) < 2:
+        raise ValueError(
+            f"cannot spread {num_tones} frequencies over this band in {num_frames} frames; "
+            "use at least 2 frequencies, a wider band below Nyquist, or more frames"
+        )
+    return cycles / num_frames
+
+
+def cacofoni_phases(frequencies: np.ndarray) -> np.ndarray:
+    """Return Schroeder phases, which keep the sinusoids from peaking together."""
+
+    rank = np.argsort(np.argsort(frequencies))
+    return -np.pi * rank * (rank + 1) / len(rank)
+
+
+def cacofoni_modulation(
+    frame: int, frequencies: np.ndarray, phases: np.ndarray, amplitude
+) -> np.ndarray:
+    """Return the modulation of every mode at one frame."""
+
+    return amplitude * np.cos(2 * np.pi * frequencies * frame + phases)
+
+
+def _cacofoni_spectrum(telemetry: np.ndarray, frequencies: np.ndarray) -> np.ndarray:
+    """Fourier amplitudes of ``(frames, channels)`` telemetry: ``(channels, frequencies)``."""
+
+    data = np.asarray(telemetry, dtype=np.float64)
+    num_frames = data.shape[0]
+    bins = np.sort(np.rint(frequencies * num_frames))
+    # A Hann line spreads to the adjacent bins, so it needs a two-bin comb.
+    if bins.size < 2 or np.min(np.diff(bins)) >= 2:
+        window = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(num_frames) / num_frames)
+    else:
+        window = np.ones(num_frames)
+    angle = 2 * np.pi * np.outer(np.arange(num_frames), frequencies)
+    weighted = window[:, None] / window.sum()
+    data = data - data.mean(axis=0)
+    return data.T @ (weighted * np.cos(angle)) - 1j * (data.T @ (weighted * np.sin(angle)))
+
+
+def cacofoni_delay(responses: np.ndarray, frequencies: np.ndarray) -> float:
+    """Return the lag, in frames, that makes complex ``responses`` real.
+
+    ``responses`` is ``(signals, frequencies)``, each column a real vector
+    times ``exp(-2j pi nu d)``. Squaring removes the unknown signs of the
+    vector, but also makes a lag of 180 degrees look like none (with every
+    sign flipped). The search therefore covers lags between -18 and 162
+    degrees at the mean frequency; use lower frequencies, or a measured
+    transfer function, for a system that lags more.
+    """
+
+    omega = 2 * np.pi * np.asarray(frequencies, dtype=np.float64)
+    squares = np.sum(np.asarray(responses) ** 2, axis=0)
+
+    def score(delay):
+        return np.real(np.exp(2j * np.multiply.outer(delay, omega)) @ squares)
+
+    alias = np.pi / omega.mean()
+    grid = np.linspace(-0.1 * alias, 0.9 * alias, 721)
+    best = grid[np.argmax(score(grid))]
+    step = grid[1] - grid[0]
+    fit = minimize_scalar(
+        lambda d: -score(d),
+        bounds=(best - step, best + step),
+        method="bounded",
+    )
+    return float(fit.x)
+
+
+def cacofoni_demodulate(
+    signals: np.ndarray,
+    commands: np.ndarray,
+    frequencies: np.ndarray,
+    *,
+    transfer: np.ndarray | None = None,
+) -> CacofoniResult:
+    """Compute an interaction matrix from modulated telemetry.
+
+    Parameters
+    ----------
+    signals : numpy.ndarray
+        Measured signal, ``(frames, signal_size)``.
+    commands : numpy.ndarray
+        Total command sent to each mode, ``(frames, num_modes)``, including
+        any closed-loop correction. Row ``i`` is the last command sent before
+        signal ``i`` was read.
+    frequencies : numpy.ndarray
+        Modulation frequency of each mode, in cycles per frame.
+    transfer : numpy.ndarray, optional
+        Complex ``H`` at each of ``frequencies``. By default ``H`` is a pure
+        delay fitted to the data.
+    """
+
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+    if len(signals) != len(commands):
+        raise ValueError(f"got {len(signals)} signal frames but {len(commands)} command frames")
+    if np.shape(commands)[1] != frequencies.size:
+        raise ValueError("commands need one column per modulation frequency")
+    measured = _cacofoni_spectrum(signals, frequencies)
+    commanded = _cacofoni_spectrum(commands, frequencies)
+    if np.any(np.abs(np.diag(commanded)) == 0):
+        raise ValueError("some modes carry no modulation; is the amplitude zero?")
+    unmix = np.linalg.inv(commanded)
+
+    delay = None
+    if transfer is None:
+        # Closed-loop crosstalk between modes disturbs the simple ratio, so
+        # refine the delay once on the unmixed response.
+        delay = cacofoni_delay(measured / np.diag(commanded), frequencies)
+        lag = np.exp(-2j * np.pi * frequencies * delay)
+        delay = cacofoni_delay((measured / lag) @ unmix * lag, frequencies)
+        transfer = np.exp(-2j * np.pi * frequencies * delay)
+    transfer = np.asarray(transfer)
+    if transfer.shape != frequencies.shape or np.any(transfer == 0):
+        raise ValueError("transfer needs one non-zero value per modulation frequency")
+
+    response = (measured / transfer) @ unmix
+    real = np.sqrt(np.mean(response.real**2, axis=0))
+    imaginary = np.sqrt(np.mean(response.imag**2, axis=0))
+    quality = real / np.maximum(imaginary, np.finfo(float).tiny)
+    return CacofoniResult(response.real, frequencies, delay, quality)
+
+
+def cacofoni_transfer(
+    signals: np.ndarray, drive: np.ndarray, frequencies: np.ndarray
+) -> np.ndarray:
+    """Return complex ``H`` at ``frequencies`` from one shape driven at all of them.
+
+    ``drive`` is the scalar time series that multiplied a fixed corrector
+    shape. The shape's response is a real vector times ``H``. The size of
+    that vector is set by ``|H(0)| = 1``: ``1 / |H|^2`` is an even function of
+    frequency, so it is fitted in powers of the squared frequency over the
+    lower half of the band and extrapolated to zero.
+    """
+
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+    measured = _cacofoni_spectrum(signals, frequencies)
+    commanded = _cacofoni_spectrum(np.asarray(drive)[:, None], frequencies)[0]
+    response = measured / commanded
+    delay = cacofoni_delay(response, frequencies)
+    lowest = int(np.argmin(frequencies))
+    reference = np.real(response[:, lowest] * np.exp(2j * np.pi * frequencies[lowest] * delay))
+    transfer = reference @ response / (reference @ reference)
+    low = np.argsort(frequencies)[: max(2, frequencies.size // 2)]
+    amplitude = np.abs(transfer[low])
+    fit = np.polynomial.Polynomial.fit(
+        frequencies[low] ** 2, amplitude**-2, 1 if low.size < 6 else 2, w=amplitude**2
+    )
+    at_zero = fit(0.0)
+    if at_zero <= 0:
+        raise ValueError(
+            "the transfer function does not extrapolate to zero frequency; "
+            "drive the corrector harder or start at a lower frequency"
+        )
+    return transfer * np.sqrt(at_zero)
+
+
+def interpolate_transfer_function(table: np.ndarray, frequencies_hz: np.ndarray) -> np.ndarray:
+    """Evaluate a transfer-function table at ``frequencies_hz``.
+
+    ``table`` has one row per frequency: hertz, amplitude, phase in radians
+    (negative for a lag). ``H(0) = 1`` is added when the table starts above
+    0 Hz. Frequencies above the table raise ``ValueError``.
+    """
+
+    table = np.asarray(table, dtype=np.float64)
+    if table.ndim != 2 or table.shape[1] != 3 or not np.all(np.isfinite(table)):
+        raise ValueError("a transfer function needs rows of (frequency_hz, amplitude, phase_rad)")
+    if np.any(table[:, 0] < 0) or np.any(table[:, 1] <= 0):
+        raise ValueError("transfer-function frequencies must be >= 0 and amplitudes positive")
+    table = table[np.argsort(table[:, 0])]
+    if table[0, 0] > 0:
+        table = np.vstack([[0.0, 1.0, 0.0], table])
+    frequencies_hz = np.asarray(frequencies_hz, dtype=np.float64)
+    if frequencies_hz.max() > table[-1, 0] * (1 + 1e-2):
+        raise ValueError(
+            f"the transfer function ends at {table[-1, 0]:.4g} Hz but the modulation "
+            f"reaches {frequencies_hz.max():.4g} Hz"
+        )
+    amplitude = np.interp(frequencies_hz, table[:, 0], table[:, 1])
+    phase = np.interp(frequencies_hz, table[:, 0], np.unwrap(table[:, 2]))
+    return amplitude * np.exp(1j * phase)

@@ -7,6 +7,7 @@ integrators, and command dispatch all come together here.
 """
 
 import math
+import os
 import numpy as np
 import time
 from collections import deque
@@ -16,7 +17,14 @@ from scipy.linalg import hadamard
 
 from pyrtc.calibration import (
     CalibrationError,
+    cacofoni_band_frequencies,
+    cacofoni_demodulate,
+    cacofoni_frequencies,
+    cacofoni_modulation,
+    cacofoni_phases,
+    cacofoni_transfer,
     interaction_matrix_from_legacy,
+    interpolate_transfer_function,
     load_component_calibration,
     normalize_legacy_calibration,
     save_calibration,
@@ -218,8 +226,9 @@ class Loop(Component):
         :meth:`check_round_trip`. Default is 0.
     im_method : str, optional
         Interaction-matrix calibration method: ``push-pull`` (one mode at a
-        time), ``hadamard`` (multiplexed push-pull over Hadamard patterns) or
-        ``docrime``. Default is "push-pull".
+        time), ``hadamard`` (multiplexed push-pull over Hadamard patterns),
+        ``docrime`` (random commands) or ``cacofoni`` (one modulation
+        frequency per mode, see :meth:`cacofoni_im`). Default is "push-pull".
     im_settle_frames : int, optional
         Signal frames discarded after each calibration poke before averaging,
         so frames exposed while the corrector was still moving are not used.
@@ -230,8 +239,21 @@ class Loop(Component):
         Default is True.
     im_timeout : float, optional
         Seconds :meth:`check_round_trip` may take, and the longest wait for
-        any single signal frame during push-pull or Hadamard calibration.
-        Default is 30.0.
+        any single signal frame during push-pull, Hadamard or CACOFONI
+        calibration. Default is 30.0.
+    im_min_frequency, im_max_frequency : float or None, optional
+        CACOFONI modulation band in Hz. Defaults: 10 cycles per record, and
+        0.7 of the Nyquist frequency.
+    im_frequency_spacing : int, optional
+        CACOFONI frequency spacing, in units of one cycle per record.
+        Default is 2.
+    im_closed_loop_gain : float, optional
+        Integrator gain that keeps the loop closed on the current control
+        matrix during CACOFONI. Default is 0 (open loop).
+    im_transfer_function : str or array, optional
+        CACOFONI transfer function, rows of (Hz, amplitude, phase in rad) or
+        a ``.npy`` file, as measured by :meth:`measure_transfer_function`.
+        Default: a pure delay fitted to the data.
     watchdog_timeout : float or None, optional
         Seconds the closed loop waits for a new ``signal`` frame before it
         declares its input stale (see :meth:`safety_status`). ``None`` or 0
@@ -369,7 +391,7 @@ class Loop(Component):
         Control output.
     """
 
-    SUPPORTED_IM_METHODS = ("push-pull", "hadamard", "docrime")
+    SUPPORTED_IM_METHODS = ("push-pull", "hadamard", "docrime", "cacofoni")
 
     _absolute_limits = (-np.inf, np.inf)
     _correction_limits = None
@@ -554,6 +576,12 @@ class Loop(Component):
             self._last_watchdog_action = None
             self._producer_alive = None
             self.last_round_trip_frames = None
+            self.im_min_frequency = set_from_config(self.conf, "im_min_frequency", None)
+            self.im_max_frequency = set_from_config(self.conf, "im_max_frequency", None)
+            self.im_frequency_spacing = int(set_from_config(self.conf, "im_frequency_spacing", 2))
+            self.im_closed_loop_gain = float(set_from_config(self.conf, "im_closed_loop_gain", 0.0))
+            self.im_transfer_function = set_from_config(self.conf, "im_transfer_function", None)
+            self.last_cacofoni = None
             self.im_file = set_from_config(self.conf, "im_file", "")
             self.legacy_calibration = normalize_legacy_calibration(
                 set_from_config(self.conf, "legacy_calibration", None)
@@ -1072,13 +1100,203 @@ class Loop(Component):
 
         return
 
+    def _measure_frame_rate(self, num_frames=50) -> float:
+        """Return the signal's frame rate in Hz, timed over ``num_frames`` frames."""
+
+        for _ in range(2):  # the first read may return a frame from long ago
+            self._next_signal(what="a calibration frame")
+        start = time.perf_counter()
+        for _ in range(num_frames):
+            self._next_signal(what="a calibration frame")
+        return num_frames / (time.perf_counter() - start)
+
+    def _modulation_comb(self, layout, num_tones, **options):
+        """Frequencies (cycles per frame) and phases for ``num_iters_im`` frames.
+
+        ``layout`` is the :mod:`pyrtc.calibration` function that places the tones.
+        """
+
+        rate = self._measure_frame_rate()
+        band = {
+            name: None if hertz is None else float(hertz) / rate
+            for name, hertz in (
+                ("min_frequency", self.im_min_frequency),
+                ("max_frequency", self.im_max_frequency),
+            )
+        }
+        try:
+            frequencies = layout(num_tones, self.num_iters_im, **band, **options)
+        except ValueError as exc:
+            raise ValueError(
+                f"{exc} (num_iters_im={self.num_iters_im}, signal at {rate:.1f} Hz)"
+            ) from exc
+        return frequencies, cacofoni_phases(frequencies)
+
+    def _record_modulated(self, modulation, closed_loop_gain=0.0):
+        """Send ``modulation(frame)`` on every frame and record ``num_iters_im`` of them.
+
+        Returns the signals, the total commands (row ``i`` is the command sent
+        last before signal ``i`` was read) and the frame rate in Hz. With a
+        ``closed_loop_gain``, an integrator on the current control matrix runs
+        underneath. It keeps its own state, so it does not integrate the
+        modulation.
+        """
+
+        settle = max(10, getattr(self, "_active_settle_frames", None) or self.im_settle_frames)
+        if closed_loop_gain > 0:
+            settle += int(np.ceil(5.0 / closed_loop_gain))
+        signals = np.empty((self.num_iters_im, self.signal_size), dtype=np.float32)
+        commands = np.empty((self.num_iters_im, self.num_modes), dtype=np.float32)
+        cm = np.array(self.cm, dtype=np.float64) if closed_loop_gain > 0 else None
+        correction = np.zeros(self.num_modes, dtype=np.float64)
+        start = None
+        command = None
+        for frame in range(-settle, self.num_iters_im + 1):
+            if command is not None:
+                signal = self._next_signal(what="a calibration frame")
+                if frame > 0:
+                    signals[frame - 1] = signal
+                    commands[frame - 1] = command
+                elif frame == 0:
+                    start = time.perf_counter()
+                if cm is not None:
+                    correction -= closed_loop_gain * (cm @ signal)
+                    correction[self.num_active_modes :] = 0
+                    correction = np.asarray(self._limit_correction(correction))
+            command = (self.flat + correction + modulation(frame)).astype(self.wfc_dtype)
+            self.send_to_wfc(command)
+        return signals, commands, self.num_iters_im / (time.perf_counter() - start)
+
+    def cacofoni_im(self):
+        """
+        Compute the interaction matrix with the CACOFONI method.
+
+        Every mode is modulated at once with amplitude ``poke_amp``, each at
+        its own frequency, for ``num_iters_im`` frames, and the IM is
+        demodulated from the recorded signal (see :mod:`pyrtc.calibration` for
+        the method and its reference). It suits systems that must be
+        calibrated on sky, such as adaptive secondary mirrors: turbulence is
+        rejected outside each mode's narrow band, and the corrector may be
+        slow compared to a frame.
+
+        With ``im_closed_loop_gain`` above 0 the loop stays closed on the
+        current control matrix, which leaves less turbulence and allows a
+        larger ``poke_amp``. The usual sequence is an open-loop run, then one
+        or two closed-loop runs at low gain.
+
+        The latency is fitted to the data. A comb that reaches frequencies
+        where the corrector no longer follows also needs
+        ``im_transfer_function``, or the affected columns come out too small.
+
+        Diagnostics are kept on ``last_cacofoni``
+        (:class:`pyrtc.calibration.CacofoniResult`).
+        """
+        component_logger = getattr(self, "logger", logger)
+        if self.poke_amp <= 0:
+            raise ValueError("poke_amp must be positive for CACOFONI calibration")
+        gain = self.im_closed_loop_gain
+        if gain < 0:
+            raise ValueError("im_closed_loop_gain must be >= 0")
+        if gain > 0 and not np.any(self.cm):
+            raise ValueError(
+                "im_closed_loop_gain needs a control matrix; calibrate in open loop "
+                "(im_closed_loop_gain = 0) or load an interaction matrix first"
+            )
+        table = self.im_transfer_function
+        if isinstance(table, (str, os.PathLike)):
+            table = np.load(table)
+
+        frequencies, phases = self._modulation_comb(
+            cacofoni_frequencies,
+            self.num_modes,
+            spacing_bins=self.im_frequency_spacing,
+        )
+        signals, commands, rate = self._record_modulated(
+            lambda frame: cacofoni_modulation(frame, frequencies, phases, self.poke_amp), gain
+        )
+        transfer = None
+        if table is not None:
+            transfer = interpolate_transfer_function(table, frequencies * rate)
+        result = cacofoni_demodulate(signals, commands, frequencies, transfer=transfer)
+        self.last_cacofoni = result
+        self.im = result.im.astype(self.signal_dtype)
+
+        component_logger.info(
+            "CACOFONI: %s modes at %.2f-%.2f Hz, %s frames at %.1f Hz, lag %s, "
+            "real/imaginary response min %.1f median %.1f",
+            self.num_modes,
+            frequencies.min() * rate,
+            frequencies.max() * rate,
+            self.num_iters_im,
+            rate,
+            "from transfer function"
+            if result.delay_frames is None
+            else f"{result.delay_frames:.2f} frames",
+            result.quality.min(),
+            np.median(result.quality),
+        )
+        weak = np.flatnonzero(result.quality < 3.0)
+        if weak.size:
+            component_logger.warning(
+                "CACOFONI response of %s mode(s) is close to the noise or has uncorrected "
+                "phase (first: %s); raise poke_amp or num_iters_im, or check the "
+                "transfer function",
+                weak.size,
+                weak[:10].tolist(),
+            )
+
+    def measure_transfer_function(self, mode=0, num_frequencies=30, filename=""):
+        """
+        Measure the system's open-loop transfer function for CACOFONI.
+
+        Drives one mode at ``num_frequencies`` frequencies at once, spread
+        over the band set by ``im_min_frequency`` and ``im_max_frequency``,
+        for ``num_iters_im`` frames. The peak command is at most ``poke_amp``.
+        The amplitude is scaled to be 1 at zero frequency, by extrapolation, so
+        start the band where the corrector still follows well. All actuators
+        are assumed to have the same dynamics.
+
+        Stop the loop first. The corrector is flattened afterwards.
+
+        Returns
+        -------
+        numpy.ndarray
+            Rows of (frequency in Hz, amplitude, phase in rad). Also stored on
+            ``im_transfer_function``, and saved to ``filename`` when given.
+        """
+        if self.poke_amp <= 0:
+            raise ValueError("poke_amp must be positive to measure a transfer function")
+        frequencies, phases = self._modulation_comb(cacofoni_band_frequencies, num_frequencies)
+        frames = np.arange(self.num_iters_im)
+        drive = np.cos(2 * np.pi * np.outer(frames, frequencies) + phases).sum(axis=1)
+        drive *= self.poke_amp / np.abs(drive).max()
+
+        def modulation(frame):
+            command = np.zeros(self.num_modes)
+            command[mode] = drive[frame % self.num_iters_im]
+            return command
+
+        try:
+            signals, commands, rate = self._record_modulated(modulation)
+        finally:
+            self.flatten()
+        transfer = cacofoni_transfer(signals, commands[:, mode], frequencies)
+        table = np.column_stack(
+            [frequencies * rate, np.abs(transfer), np.unwrap(np.angle(transfer))]
+        )
+        self.im_transfer_function = table
+        if filename:
+            np.save(filename, table)
+        return table
+
     def compute_im(self, round_trip_check=None):
         """
         Compute the interaction matrix using the configured ``im_method``.
 
         ``push-pull`` (default) pokes one mode at a time, ``hadamard`` pokes
-        Hadamard patterns over all modes and demultiplexes, and ``docrime``
-        correlates random commands with the signal. Unless disabled,
+        Hadamard patterns over all modes and demultiplexes, ``docrime``
+        correlates random commands with the signal, and ``cacofoni`` modulates
+        every mode at its own frequency (:meth:`cacofoni_im`). Unless disabled,
         :meth:`check_round_trip` runs first so calibration only starts once
         the pipeline is live. The corrector is flattened afterwards and the
         control matrix is recomputed.
@@ -1093,6 +1311,10 @@ class Loop(Component):
             method = self._validate_im_method(self.im_method)
             check = self.im_round_trip_check if round_trip_check is None else round_trip_check
             settle_frames = self.im_settle_frames
+            if method == "cacofoni" and self.im_closed_loop_gain > 0:
+                # The check pokes in open loop, and a control matrix that
+                # closes the loop already shows that commands reach the signal.
+                check = False
             if check:
                 frames = self.check_round_trip()
                 # Discard at least as many frames as the measured round trip
@@ -1112,6 +1334,8 @@ class Loop(Component):
             try:
                 if method == "docrime":
                     self.docrime_im()
+                elif method == "cacofoni":
+                    self.cacofoni_im()
                 elif method == "hadamard":
                     self.hadamard_im()
                 else:

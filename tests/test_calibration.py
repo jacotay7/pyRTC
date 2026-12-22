@@ -479,3 +479,139 @@ def test_migrate_calibration_cli(tmp_path, shwfs_factory):
         == 0
     )
     np.testing.assert_array_equal(cal.load_calibration(tmp_path / "ref_v2.npz").data, 0.5)
+
+
+# CACOFONI: a simulated system with a known interaction matrix.
+
+
+def _cacofoni_telemetry(
+    true_im, frequencies, num_frames, *, delay=2, lag=0.0, amplitude=0.1, gain=0.0, turbulence=0.0
+):
+    """Drive ``true_im`` with a CACOFONI comb; return its signals and commands.
+
+    Commands act ``delay`` frames late, after a first-order response with a
+    time constant of ``lag`` frames. ``gain`` closes the loop on the true matrix.
+    """
+    rng = np.random.default_rng(3)
+    num_modes = true_im.shape[1]
+    phases = cal.cacofoni_phases(frequencies)
+    follow = 1.0 - np.exp(-1.0 / lag) if lag else 1.0
+    cm = np.linalg.pinv(true_im)
+    settle = 200
+    walk = np.cumsum(rng.normal(size=(num_frames + settle, num_modes)), axis=0) * turbulence
+    pipeline = [np.zeros(num_modes)] * (delay + 1)
+    mirror, correction = np.zeros(num_modes), np.zeros(num_modes)
+    signals, commands = [], []
+    for frame in range(-settle, num_frames):
+        command = correction + cal.cacofoni_modulation(frame, frequencies, phases, amplitude)
+        pipeline = [command, *pipeline[:-1]]
+        mirror = mirror + follow * (pipeline[delay] - mirror)
+        signal = true_im @ (mirror + walk[frame + settle])
+        correction = correction - gain * cm @ signal
+        if frame >= 0:
+            signals.append(signal)
+            commands.append(command)
+    return np.array(signals), np.array(commands)
+
+
+def _relative_error(im, true_im):
+    return np.linalg.norm(im - true_im) / np.linalg.norm(true_im)
+
+
+@pytest.fixture
+def cacofoni_im_true():
+    return np.random.default_rng(5).normal(size=(30, 12))
+
+
+@pytest.mark.parametrize("spacing", [1, 2, 3])
+def test_cacofoni_frequencies_are_distinct_whole_cycles(spacing):
+    frequencies = cal.cacofoni_frequencies(9, 1000, min_frequency=0.02, spacing_bins=spacing)
+    cycles = frequencies * 1000
+    np.testing.assert_allclose(cycles, np.rint(cycles), atol=1e-9)
+    np.testing.assert_allclose(np.diff(np.sort(cycles)), spacing)
+    assert cycles.min() == pytest.approx(20)
+    # Even modes go up in frequency and odd modes come down.
+    assert np.all(np.diff(frequencies[::2]) > 0) and np.all(np.diff(frequencies[1::2]) < 0)
+
+
+def test_cacofoni_frequencies_say_how_many_frames_a_comb_needs():
+    with pytest.raises(ValueError, match="use at least (\\d+) frames") as info:
+        cal.cacofoni_frequencies(100, 200, min_frequency=0.02)
+    needed = int(str(info.value).split("at least ")[1].split()[0])
+    assert cal.cacofoni_frequencies(100, needed, min_frequency=0.02).max() <= 0.35
+
+
+@pytest.mark.parametrize("delay", [0, 1, 3])
+@pytest.mark.parametrize("gain", [0.0, 0.1])
+def test_cacofoni_recovers_im_and_latency(cacofoni_im_true, delay, gain):
+    frequencies = cal.cacofoni_frequencies(12, 1000, min_frequency=0.02)
+    signals, commands = _cacofoni_telemetry(
+        cacofoni_im_true, frequencies, 1000, delay=delay, gain=gain
+    )
+    result = cal.cacofoni_demodulate(signals, commands, frequencies)
+    # Signs matter: a wrong latency branch would flip the whole matrix.
+    assert _relative_error(result.im, cacofoni_im_true) < 5e-3
+    assert result.delay_frames == pytest.approx(delay, abs=0.02)
+    assert result.quality.min() > 50
+
+
+def test_cacofoni_closed_loop_beats_open_loop_under_turbulence(cacofoni_im_true):
+    frequencies = cal.cacofoni_frequencies(12, 2000, min_frequency=0.03)
+    errors = {}
+    for name, options in {"open": {}, "closed": {"gain": 0.1, "amplitude": 0.4}}.items():
+        telemetry = _cacofoni_telemetry(
+            cacofoni_im_true, frequencies, 2000, turbulence=0.01, **options
+        )
+        result = cal.cacofoni_demodulate(*telemetry, frequencies)
+        errors[name] = _relative_error(result.im, cacofoni_im_true)
+    assert errors["open"] < 0.3
+    assert errors["closed"] < 0.5 * errors["open"]
+
+
+def test_cacofoni_transfer_function_corrects_a_slow_mirror(cacofoni_im_true):
+    delay, lag, num_frames = 2, 5.0, 2000
+    # Measure H by driving one mode at many frequencies.
+    band = cal.cacofoni_band_frequencies(25, num_frames, max_frequency=0.1)
+    frames = np.arange(num_frames)
+    drive = np.cos(2 * np.pi * np.outer(frames, band)).sum(axis=1)
+    decay = np.exp(-1.0 / lag)
+    z = np.exp(2j * np.pi * band)
+    expected = z**-delay * (1 - decay) / (1 - decay / z)
+    spectrum = np.exp(2j * np.pi * np.outer(frames, band)) * expected
+    signals = np.outer(spectrum.real.sum(axis=1), cacofoni_im_true[:, 4])
+    transfer = cal.cacofoni_transfer(signals, drive, band)
+    np.testing.assert_allclose(transfer, expected, atol=0.01)
+
+    frequencies = cal.cacofoni_frequencies(12, num_frames, min_frequency=0.04)
+    telemetry = _cacofoni_telemetry(cacofoni_im_true, frequencies, num_frames, delay=delay, lag=lag)
+    uncorrected = cal.cacofoni_demodulate(*telemetry, frequencies)
+    assert _relative_error(uncorrected.im, cacofoni_im_true) > 0.2
+    # Hz equals cycles per frame at 1 frame/s.
+    table = np.column_stack([band, np.abs(transfer), np.unwrap(np.angle(transfer))])
+    corrected = cal.cacofoni_demodulate(
+        *telemetry,
+        frequencies,
+        transfer=cal.interpolate_transfer_function(table, frequencies),
+    )
+    assert corrected.delay_frames is None
+    assert _relative_error(corrected.im, cacofoni_im_true) < 0.03
+
+
+def test_cacofoni_quality_flags_a_mode_the_corrector_cannot_make(cacofoni_im_true):
+    cacofoni_im_true[:, 7] = 0.0
+    frequencies = cal.cacofoni_frequencies(12, 1000, min_frequency=0.03)
+    signals, commands = _cacofoni_telemetry(cacofoni_im_true, frequencies, 1000)
+    signals += np.random.default_rng(0).normal(0, 0.05, signals.shape)
+    quality = cal.cacofoni_demodulate(signals, commands, frequencies).quality
+    assert np.argmin(quality) == 7 and quality[7] < 3 < np.delete(quality, 7).min()
+
+
+def test_interpolate_transfer_function_checks_its_table():
+    table = [[10.0, 0.5, -1.0], [20.0, 0.25, -2.0]]
+    value = cal.interpolate_transfer_function(table, np.array([5.0, 15.0]))
+    np.testing.assert_allclose(np.abs(value), [0.75, 0.375])
+    np.testing.assert_allclose(np.angle(value), [-0.5, -1.5])
+    with pytest.raises(ValueError, match="ends at 20 Hz"):
+        cal.interpolate_transfer_function(table, np.array([30.0]))
+    with pytest.raises(ValueError, match="rows of"):
+        cal.interpolate_transfer_function([[1.0, 2.0]], np.array([1.0]))
