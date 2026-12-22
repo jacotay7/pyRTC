@@ -577,11 +577,7 @@ class Loop(Component):
             self.integral_limits = set_from_config(self.conf, "integral_limits", [-np.inf, np.inf])
             self.absolute_limits = set_from_config(self.conf, "absolute_limits", [-np.inf, np.inf])
             self.derivative_filter = set_from_config(self.conf, "derivative_filter", 0.1)
-            self.integral = 0
-
-            self.previous_wf_error = np.zeros_like(self.read_stream("wfc", block=False))
-            self.previous_derivative = np.zeros_like(self.previous_wf_error)
-            self.control_output = np.zeros_like(self.previous_wf_error)
+            self.reset_controller()
 
             # Pre-allocated hot-path read buffers (ignored for GPU streams).
             self._signal_buffer = np.empty(self.signal_shape, dtype=self.signal_dtype)
@@ -1184,13 +1180,46 @@ class Loop(Component):
             )
             raise
 
+    def reset_controller(self):
+        """
+        Clear the state the integrators keep between frames.
+
+        That is the PID integral, errors and output, and the commands
+        :meth:`predictive_integrator` remembers. The correction itself, the
+        gains and a fitted predictor are kept. :meth:`flatten` and
+        :meth:`start` call this.
+        """
+
+        self.integral = 0
+        self.previous_wf_error = np.zeros_like(self.flat)
+        self.previous_derivative = np.zeros_like(self.flat)
+        self.control_output = np.zeros_like(self.flat)
+        sent = getattr(self, "_sent_commands", None)
+        if sent is not None:
+            sent.clear()
+
+    def start(self):
+        """
+        Close the loop: start or resume the registered integrators.
+
+        A stopped loop starts with a clean controller state (see
+        :meth:`reset_controller`) from the correction now on the corrector.
+        """
+        if not self.running:
+            self.reset_controller()
+        super().start()
+
     def flatten(self):
         """
         Send the flat correction to the wavefront corrector.
+
+        Also clears the controller state (see :meth:`reset_controller`), so the
+        loop does not push back towards the old correction.
         """
         component_logger = getattr(self, "logger", logger)
         try:
             self.send_to_wfc(self.flat)
+            self.reset_controller()
             component_logger.info("Flattened loop correction")
         except Exception:
             component_logger.exception("Failed to flatten loop correction")
