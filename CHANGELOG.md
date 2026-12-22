@@ -4,20 +4,6 @@ All notable changes to `pyrtcao` will be documented in this file.
 
 ## Unreleased
 
-### Added
-
-- **CACOFONI interaction matrices (`im_method: cacofoni`).** Measures the IM
-  on sky by modulating every mode at its own frequency (Zhang et al.,
-  AJ 172, 304), for systems without a calibration source such as adaptive
-  secondary mirrors. It runs in open loop, or in closed loop with
-  `im_closed_loop_gain`. The latency is fitted to the data;
-  `Loop.measure_transfer_function()` measures the response of a slow
-  corrector so that `im_transfer_function` can correct for it. New options:
-  `im_min_frequency`, `im_max_frequency`, `im_frequency_spacing`,
-  `im_closed_loop_gain`, `im_transfer_function`. Example:
-  `examples/synthetic_shwfs/cacofoni_asm_example.py`.
-- `SyntheticSHWFS` takes `dm_time_constant_s`, a first-order corrector lag.
-
 ### Fixed
 
 - **SPECULA examples now correct turbulence (#175).** With
