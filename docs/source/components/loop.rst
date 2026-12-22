@@ -141,7 +141,10 @@ Modal Gains
 Each controlled mode ``i`` runs with the gain
 ``gain * modal_gains[i] / optical_gains[i]`` (``loop.effective_gains``). The
 per-mode factors are folded into the control matrix, so they cost nothing per
-frame, and every integrator uses them. ``modal_gains`` and ``optical_gains``
+frame. The standard and leaky integrators use them, with and without pseudo
+open-loop slopes. ``pid_integrator``, ``pid_integrator_pol`` and
+``predictive_integrator`` do not: their gains are the same for every mode.
+``modal_gains`` and ``optical_gains``
 default to 1. Set them in the config (a list with ``num_modes`` values or a
 ``.npy`` file) or at run time with ``set_modal_gains`` and
 ``set_optical_gains``. ``optical_gains`` compensates a WFS's reduced
