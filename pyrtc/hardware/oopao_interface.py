@@ -101,8 +101,9 @@ class OOPAOWFSensor(WavefrontSensor):
     def expose(self):
         self._propagate_source()
 
-        # Generate a new exposure
-        self.data = self.wfs.cam.frame.astype(np.uint16)
+        # Generate a new exposure. Saturate like a detector: a plain cast wraps
+        # a bright pixel round to a dark one.
+        self.data = np.clip(self.wfs.cam.frame, 0, np.iinfo(np.uint16).max).astype(np.uint16)
         super().expose()
 
         return

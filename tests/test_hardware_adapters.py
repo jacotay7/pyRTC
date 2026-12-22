@@ -2117,6 +2117,32 @@ def test_oopao_wfs_static_dm_does_not_accumulate_without_atmosphere(monkeypatch)
     assert np.array_equal(first, second)
     assert np.all(first == 8)
 
+    # A frame brighter than uint16 saturates instead of wrapping to a dark one.
+    fake_context.dm.OPD = np.full((2, 2), 20000.0)
+    sensor.expose()
+    assert np.all(sensor.data == 65535)
+
+
+def test_specula_wfs_frame_saturates_instead_of_wrapping():
+    import threading
+
+    module = importlib.import_module("pyrtc.hardware.specula_interface")
+    pixels = np.array([[-3.0, 100.0], [65535.0, 70000.0]], dtype=np.float32)
+    context = types.SimpleNamespace(
+        _lock=threading.Lock(),
+        _step_locked=lambda: None,
+        _bindings=types.SimpleNamespace(cpu_array=lambda array: array),
+        detector=types.SimpleNamespace(
+            outputs={"out_pixels": types.SimpleNamespace(pixels=pixels)}
+        ),
+    )
+    owner = next(cls for cls in vars(module).values() if hasattr(cls, "capture_wfs"))
+
+    frame = owner.capture_wfs(context)
+
+    assert frame.dtype == np.uint16
+    np.testing.assert_array_equal(frame, [[0, 100], [65535, 65535]])
+
 
 def _oopao_param():
     return {

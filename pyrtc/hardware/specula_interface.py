@@ -737,10 +737,12 @@ class SPECULASystemContext:
     def capture_wfs(self) -> np.ndarray:
         with self._lock:
             self._step_locked()
-            return np.asarray(
-                self._bindings.cpu_array(self.detector.outputs["out_pixels"].pixels),
-                dtype=np.uint16,
+            pixels = np.asarray(
+                self._bindings.cpu_array(self.detector.outputs["out_pixels"].pixels)
             )
+            # Saturate like a detector: a plain cast wraps a bright pixel round
+            # to a dark one.
+            return np.clip(pixels, 0, np.iinfo(np.uint16).max).astype(np.uint16)
 
     def _step_locked(self) -> None:
         """Advance the whole optical chain by one simulation step.
