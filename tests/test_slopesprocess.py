@@ -844,3 +844,33 @@ def test_failed_reference_slopes_keep_the_old_reference():
             _wait_for_new_signals(proc, 2)
             proc.take_ref_slopes(timeout=5.0)
         assert not np.array_equal(proc.ref_slopes, old)
+
+
+def test_take_valid_sub_aps_keeps_the_illuminated_sub_apertures(tmp_path):
+    flux = np.array([[0, 60, 60, 0], [40, 100, 100, 60], [60, 100, 100, 60], [0, 60, 60, 4]])
+    image = np.kron(flux, np.ones((8, 8))).astype(np.int32) + 2  # 2: background
+    path = tmp_path / "valid.npy"
+    with _live_shwfs(ref_slope_count=2, contrast=1.0, image_noise=2.0) as (proc, wfs):
+        with pytest.raises(TimeoutError, match="0 of 2"):
+            proc.take_valid_sub_aps(timeout=0.05)
+        with frame_producer(wfs, [image]):
+            mask = proc.take_valid_sub_aps()
+            assert np.array_equal(mask, np.concatenate([flux >= 50] * 2))
+            assert np.array_equal(proc.valid_sub_aps, mask)
+            assert proc.signal.shape == (int(mask.sum()),)
+            lower = proc.take_valid_sub_aps(flux_fraction=0.35, count=1)
+            assert np.array_equal(lower, np.concatenate([flux >= 40] * 2))
+            proc.offset_x = 4  # the last column no longer fits on the image
+            assert not proc.take_valid_sub_aps(flux_fraction=0.01)[:, -1].any()
+            proc.offset_x = 0
+            for bad in (0, 1.5):
+                with pytest.raises(ValueError, match="flux_fraction"):
+                    proc.take_valid_sub_aps(flux_fraction=bad)
+        with frame_producer(wfs, [np.zeros_like(image)]):
+            time.sleep(0.01)
+            with pytest.raises(ValueError, match="No sub-aperture has flux"):
+                proc.take_valid_sub_aps()
+        proc.set_valid_sub_aps(mask)
+        proc.save_valid_sub_aps(str(path))
+    with _live_shwfs(valid_sub_aps_file=str(path)) as (proc, _):
+        assert np.array_equal(proc.valid_sub_aps, mask)
