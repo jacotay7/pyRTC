@@ -9,6 +9,14 @@ on:
       - main
       - dev
 
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run of the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   qt-offscreen:
     runs-on: ubuntu-latest
@@ -20,6 +28,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-test.txt
 
       - name: Install Qt runtime libraries
         run: |
