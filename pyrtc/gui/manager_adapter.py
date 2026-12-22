@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from ast import literal_eval
-import importlib
-import importlib.util
 import inspect
 from pathlib import Path
 import subprocess
@@ -12,6 +10,7 @@ from typing import Any
 import yaml
 
 from pyrtc.manager import DEFAULT_COMPONENT_ORDER, RTCManager
+from pyrtc.component_loading import import_symbol, import_symbol_from_file
 from pyrtc.component_descriptors import (
     describe_component_class,
     get_component_descriptor,
@@ -139,31 +138,8 @@ def _graph_layout_positions(config: dict[str, Any]) -> dict[str, dict[str, float
 
 def _import_component_class(class_path: str, component_file: str | None = None):
     if component_file:
-        module_path = Path(component_file).expanduser().resolve()
-        module_name = (
-            f"pyrtc_builder_{module_path.stem}_{abs(hash(str(module_path))) & 0xFFFFFFFF:x}"
-        )
-        spec = importlib.util.spec_from_file_location(module_name, module_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load component module from '{module_path}'")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        attr_name = class_path.rsplit(".", 1)[-1]
-        return getattr(module, attr_name)
-
-    if "." not in class_path:
-        for module_name in ("pyrtc.hardware", "pyrtc"):
-            try:
-                module = importlib.import_module(module_name)
-                if hasattr(module, class_path):
-                    return getattr(module, class_path)
-            except Exception:
-                continue
-        raise ImportError(f"Unable to resolve component class '{class_path}'")
-
-    module_name, attr_name = class_path.rsplit(".", 1)
-    module = importlib.import_module(module_name)
-    return getattr(module, attr_name)
+        return import_symbol_from_file(component_file, class_path.rsplit(".", 1)[-1])
+    return import_symbol(class_path)
 
 
 def _default_value_for_field(field_descriptor) -> Any:
