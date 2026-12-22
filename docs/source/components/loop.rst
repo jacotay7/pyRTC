@@ -130,6 +130,12 @@ producer is still alive (stalled) or has exited, and applies
     watchdog_timeout: 0.5   # seconds; null or 0 disables the watchdog
     watchdog_action: open
 
+A ``signal`` frame holding a NaN or infinity is skipped: the correction is
+held until the next finite frame. Without this, one such frame would leave
+every later correction NaN, because the integrators start from the last one.
+Skipped frames are counted as ``nonfinite_frames`` in ``safety_status()`` and
+raise an alert while they last.
+
 ``loop.safety_status()`` reports ``input_stale``, ``producer_alive``, the
 number of stale episodes, and human-readable ``alerts``. The manager includes
 it as ``safety`` in each component's status (soft and hard RTC), and the

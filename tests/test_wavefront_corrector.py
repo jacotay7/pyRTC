@@ -242,3 +242,40 @@ def test_set_command_limits_at_run_time_and_validation(monkeypatch):
             wfc.set_command_limits(float("nan"))
     finally:
         wfc.close()
+
+
+@pytest.mark.parametrize("frame_delay", [0, 2])
+def test_nonfinite_command_holds_the_last_shape(monkeypatch, frame_delay):
+    """``np.clip`` passes NaN, so ``command_cap`` alone does not protect the device."""
+    wfc = _limited_wfc(monkeypatch, command_cap=1.0, frame_delay=frame_delay)
+    good = [0.1, 0.2, 0.3, 5.0]
+    try:
+        for _ in range(3):
+            _apply(wfc, good)
+        for bad in (np.nan, np.inf):
+            for _ in range(3):
+                shape = _apply(wfc, [0.0, bad, 0.0, 0.0])
+                assert np.allclose(shape, [0.1, 0.2, 0.3, 1.0])
+        status = wfc.safety_status()
+        assert status["nonfinite_commands"] == 6
+        assert any("not finite" in alert for alert in status["alerts"])
+
+        for _ in range(3):
+            shape = _apply(wfc, [0.0, 0.0, 0.0, 0.0])
+        assert np.array_equal(shape, np.zeros(4))
+        assert wfc.safety_status()["alerts"] == []
+    finally:
+        wfc.close()
+
+
+def test_nonfinite_first_command_applies_the_flat_and_flat_must_be_finite(monkeypatch):
+    wfc = _limited_wfc(monkeypatch)
+    try:
+        flat = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)
+        wfc.set_flat(flat)
+        assert np.array_equal(_apply(wfc, [np.nan] * 4), flat)
+        with pytest.raises(ValueError, match="flat"):
+            wfc.set_flat(np.array([0.0, np.nan, 0.0, 0.0]))
+        assert np.array_equal(wfc.flat, flat)
+    finally:
+        wfc.close()

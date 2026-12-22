@@ -77,6 +77,9 @@ class ALPAODM(WavefrontCorrector):
     responsible for discovering the mirror geometry, applying safety limits to
     outgoing commands, handling optional floating-actuator masks, and resetting
     the device on teardown.
+
+    The SDK takes commands as a fraction of the full stroke, in ``[-1, 1]``, so
+    ``command_cap`` defaults to 1. Lower it to use less of the stroke.
     """
 
     EXTRA_CONFIG_KEYS = ("serial", "floating_actuators_file", "layout_file", "sdk_path")
@@ -89,6 +92,8 @@ class ALPAODM(WavefrontCorrector):
             self.layout_file = conf.get("layout_file", "")
             DM = _load_alpao_dm_class(conf.get("sdk_path"))
             self.dm = DM(self.serial)
+            if self.command_cap is None:
+                self.command_cap = 1.0
             self.CAP = self.command_cap
             self.num_actuators = int(self.dm.Get("NBOfActuator"))
 
