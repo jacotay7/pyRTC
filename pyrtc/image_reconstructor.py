@@ -464,7 +464,8 @@ def load_torch_model(
 
     Exactly one source must be given: a ``model_file``, either an exported
     program (``.pt2``, ``torch.export.save``; export it in eval mode) or a
-    TorchScript file (any other suffix, ``torch.jit.load``), or a
+    TorchScript file (any other suffix; only with a torch release that still
+    has ``torch.jit.load``), or a
     ``model_factory`` called with ``model_kwargs`` that returns an
     ``nn.Module``. ``state_dict_file`` (a ``torch.save`` of
     a state dict, loaded with ``weights_only=True``) is then loaded into it
@@ -479,6 +480,12 @@ def load_torch_model(
     if model_file.endswith(".pt2"):
         model = torch.export.load(model_file).module()
     elif model_file:
+        if not hasattr(torch.jit, "load"):
+            raise RuntimeError(
+                f"torch {torch.__version__} can no longer load TorchScript files such as "
+                f"{model_file!r}; save the model with torch.export.save as a .pt2 file, or "
+                "use model_factory with state_dict_file"
+            )
         model = torch.jit.load(model_file, map_location="cpu")
     else:
         factory = _import_factory(model_factory, model_factory_file or None)

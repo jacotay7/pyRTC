@@ -349,7 +349,9 @@ ruff check . && ruff format --check .    # lint, as in CI
   is used, which is how a `CorrectorSplitter` can sit in the `wfc` section
   and a `TorchImageReconstructor` in the `slopes` section. Code that reads a
   section's family-specific keys (`slopes.type`) must use `.get`.
-- torch 2.11 deprecates TorchScript (`torch.jit.script/save/load` warn).
+- torch 2.11 deprecates TorchScript (`torch.jit.script/save/load` warn), and
+  2.16 no longer has those functions, so tests use `.pt2` files and only cover
+  TorchScript when `torch.jit.load` exists.
   `TorchImageReconstructor` also loads `torch.export` `.pt2` files; exported
   modules raise `NotImplementedError` on `.eval()`. `nn.Module.to()` moves a
   model in place, so a runner built on a caller's module moves that module
