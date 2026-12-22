@@ -382,13 +382,6 @@ class OOPAOSystemContext:
         )
         self.atmosphere_enabled = False
         self.components: dict[str, Any] = {}
-        self.tel_input = tel
-        self.tel_psf_input = tel_psf
-        self.ngs_input = ngs
-        self.src_input = src
-        self.atm_input = atm
-        self.dm_input = dm
-        self.wfs_input = wfs
         self.tel = tel
         self.tel_psf = tel_psf
         self.ngs = ngs
@@ -460,19 +453,6 @@ class OOPAOSystemContext:
 
     def get_component(self, section_name: str) -> Any:
         return self.components.get(str(section_name))
-
-    def restart_simulation(self):
-        self.__init__(
-            self.resource_conf,
-            self.system_conf,
-            tel=self.tel_input,
-            tel_psf=self.tel_psf_input,
-            ngs=self.ngs_input,
-            src=self.src_input,
-            atm=self.atm_input,
-            dm=self.dm_input,
-            wfs=self.wfs_input,
-        )
 
     def _describe_supported_inputs(self):
         return (

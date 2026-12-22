@@ -46,7 +46,6 @@ class XIMEAWFS(WavefrontSensor):
             self.cam = xiapi.Camera()
             self.cam.open_device_by("XI_OPEN_BY_SN", str(conf["serial"]))
 
-            self.downsampled_image = None
             if "bit_depth" in conf:
                 self.set_bit_depth(conf["bit_depth"])
             if "binning" in conf:
@@ -135,13 +134,6 @@ class XIMEAWFS(WavefrontSensor):
 
         self.cam.get_image(self.img)
 
-        # self.data = np.ndarray((self.img.width,self.img.height),
-        #                        buffer= self.img.get_image_data_raw(),
-        #                        dtype=np.uint16)
-        # if self.binning > 2:
-        #     # /2 is adjusted for on-chip binning
-        #     self.data = downsample_uint16_image_jit(self.img.get_image_data_numpy(), self.binning//2)
-        # else:
         # (height, width) frames: pyrtc's [y, x] image shape, no transpose.
         self.data = self.img.get_image_data_numpy()
         super().expose()
