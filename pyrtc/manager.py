@@ -46,12 +46,15 @@ def work(obj, function_name, affinity):
     """
     set_affinity_and_priority(function_name, affinity, getattr(obj, "realtime_priority", 0))
     work_function = getattr(obj, function_name, None)
+    counts = obj._worker_counts.setdefault(function_name, {"calls": 0, "failures": 0, "last": 0.0})
     failing = False
     last_logged = 0.0
     while obj.alive:
         if obj.running:
             try:
                 work_function()
+                counts["calls"] += 1
+                counts["last"] = time.monotonic()
                 if failing:
                     failing = False
                     obj._failing_workers.pop(function_name, None)
@@ -63,6 +66,7 @@ def work(obj, function_name, affinity):
                     # close() interrupted the call (e.g. a blocking read).
                     break
                 component_logger = getattr(obj, "logger", logger)
+                counts["failures"] += 1
                 count = obj._record_worker_failure(function_name, exc)
                 now = time.monotonic()
                 if not failing:
@@ -193,6 +197,7 @@ class ComponentRuntimeStatus:
     log_file: str | None = None
     desired_running: bool = False
     safety: dict | None = None
+    counters: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -215,6 +220,7 @@ class ComponentRuntimeStatus:
             "log_file": self.log_file,
             "desired_running": self.desired_running,
             "safety": self.safety,
+            "counters": self.counters,
         }
 
 
@@ -238,6 +244,7 @@ class BaseComponentRuntime:
         self.heartbeat_timeout = float(heartbeat_timeout)
         self.log_file = None
         self.desired_running = False
+        self.counters = None
 
     @property
     def component_class_path(self) -> str:
@@ -330,6 +337,7 @@ class BaseComponentRuntime:
             log_file=self.log_file,
             desired_running=self.desired_running,
             safety=self._safety_status(),
+            counters=self.counters,
         ).to_dict()
 
     def _safety_status(self) -> dict | None:
@@ -467,7 +475,9 @@ class SoftComponentRuntime(BaseComponentRuntime):
             self._record_problem("component reported running=False", state="degraded")
             return self.state
         health_status = getattr(self.component, "health_status", None)
-        failing = health_status()["failing"] if running and callable(health_status) else {}
+        health = health_status() if callable(health_status) else {}
+        self.counters = health.get("counters")
+        failing = health.get("failing") if running else None
         if failing:
             self._record_failing_workers(failing)
         elif running:
@@ -624,6 +634,7 @@ class HardComponentRuntime(BaseComponentRuntime):
             last_contact = health.get("last_contact_time")
             state = health.get("state", self.state)
             failing = health.get("failing")
+            self.counters = health.get("counters", self.counters)
             if not health.get("unresponsive"):
                 self._unresponsive_since = None
             elif self._unresponsive_since is None:

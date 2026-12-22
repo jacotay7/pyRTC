@@ -268,6 +268,7 @@ def test_status_reports_component_safety(private_system):
     assert loop_safety["watchdog_action"] == "hold"
     assert loop_safety["alerts"] == []
     assert "saturated_actuators" in components["wfc"]["safety"]
+    assert set(components["loop"]["counters"]) == {"workers", "inputs"}
     assert components["wfs"]["safety"] is None
 
 
@@ -325,6 +326,7 @@ def test_failing_worker_shows_in_the_component_state():
     try:
         _wait_for(lambda: runtime.refresh_health() == "degraded")
         assert "expose failed" in runtime.error
+        assert runtime.status()["counters"]["workers"]["expose"]["failures"] >= 1
         assert "camera lost" in runtime.error
         _wait_for(lambda: runtime.refresh_health() == "failed")
 

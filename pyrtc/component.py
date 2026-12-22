@@ -143,6 +143,9 @@ class Component:
         self.worker_functions = []
         self._workers_lock = threading.Lock()
         self._failing_workers = {}
+        self._worker_counts = {}
+        self._input_counts = {}
+        self._resumed = set()
         self.section_name = conf.get("_sectionName")
         self.system_streams = dict(conf.get("_systemStreams", {}))
         self._stream_inputs = {}
@@ -296,7 +299,22 @@ class Component:
             self._consumed_counts[name] = publication.count
         if name in self._stream_inputs:
             self.frame_id = publication.frame_id
+            if block:
+                self._count_input(name, consumed, publication.count)
         return publication.payload
+
+    def _count_input(self, name: str, consumed: int | None, count: int) -> None:
+        counts = self._input_counts.get(name)
+        if counts is None:
+            counts = self._input_counts[name] = {"frames": 0, "skipped": 0, "last": 0.0}
+        counts["frames"] += 1
+        counts["last"] = time.monotonic()
+        if consumed is None or name not in self._resumed:
+            # First read since start(): frames published while paused were
+            # not skipped.
+            self._resumed.add(name)
+        else:
+            counts["skipped"] += max(0, int(count) - int(consumed) - 1)
 
     def _read_after(self, stream, name: str, consumed: int, timeout: float | None, out):
         # Level-triggered on the last consumed count, so a write published
@@ -353,10 +371,45 @@ class Component:
         ``failing`` maps the name of each worker function whose last call
         raised to the number of failures in a row (``count``), the time of the
         first of them (``since``) and the last ``error``. The manager turns
-        this into the component's state.
+        this into the component's state. ``counters`` is :meth:`counters`.
         """
 
-        return {"running": bool(self.running), "failing": dict(self._failing_workers)}
+        return {
+            "running": bool(self.running),
+            "failing": dict(self._failing_workers),
+            "counters": self.counters(),
+        }
+
+    def counters(self) -> dict:
+        """Return how much the component has processed since it was constructed.
+
+        ``workers`` has one entry per worker function: ``calls`` that
+        succeeded, ``failures``, and ``last_call_age``. ``inputs`` has one per
+        input stream it consumes: ``frames`` read, ``skipped`` (published but
+        replaced before the component read them; not counted while it is
+        stopped), and ``last_frame_age``. Ages are in seconds, ``None`` before
+        the first call.
+        """
+
+        now = time.monotonic()
+        return {
+            "workers": {
+                name: {
+                    "calls": entry["calls"],
+                    "failures": entry["failures"],
+                    "last_call_age": now - entry["last"] if entry["calls"] else None,
+                }
+                for name, entry in dict(self._worker_counts).items()
+            },
+            "inputs": {
+                name: {
+                    "frames": entry["frames"],
+                    "skipped": entry["skipped"],
+                    "last_frame_age": now - entry["last"],
+                }
+                for name, entry in dict(self._input_counts).items()
+            },
+        }
 
     @classmethod
     def describe(cls):
@@ -485,6 +538,8 @@ class Component:
         if getattr(self, "_closed", False):
             raise RuntimeError(f"{self.__class__.__name__} is closed and cannot be restarted")
         try:
+            if not self.running:
+                self._resumed.clear()
             self.running = True
             self._start_workers()
             component_logger.info("Started component")
