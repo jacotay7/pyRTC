@@ -387,8 +387,12 @@ def test_expected_output_shm_specs_include_specula_shwfs_signal2d():
     assert specs["signal_2d"]["shape"] == (40, 20)
 
 
-def test_sharp_lab_example_runs_on_the_synthetic_system(tmp_path, capsys):
+def test_sharp_lab_example_runs_on_the_synthetic_system(tmp_path, capsys, monkeypatch):
     """The lab script, with the synthetic system in place of the lab hardware."""
+
+    # Another test may have exported its own logging settings.
+    monkeypatch.setenv("PYRTC_LOG_CONSOLE", "1")
+    monkeypatch.setenv("PYRTC_LOG_LEVEL", "INFO")
 
     script = REPO_ROOT / "examples" / "sharp_lab" / "sharp_lab_example.py"
     main = runpy.run_path(str(script))["main"]
