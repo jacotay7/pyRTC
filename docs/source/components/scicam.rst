@@ -59,6 +59,15 @@ Common configuration and workflow concerns include:
 
 This class is often subclassed for site-specific cameras under `pyrtc.hardware`.
 
+Tip-Tilt Streams
+----------------
+
+``compute_strehl`` publishes how far the PSF has moved from the model PSF:
+
+- ``tiptilt_xy``, shape ``(2,)``: the centroid offset ``[x, y]`` in pixels. ``x``
+  follows columns and ``y`` rows, so its sign tells which way to steer.
+- ``tiptilt``, shape ``(1,)``: the length of that offset.
+
 
 Image Shape Convention
 ----------------------

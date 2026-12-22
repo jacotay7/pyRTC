@@ -290,6 +290,7 @@ def test_expected_output_specs_follow_component_output_aliases():
                 "psf_long": "long_custom",
                 "strehl": "strehl_custom",
                 "tiptilt": "tiptilt_custom",
+                "tiptilt_xy": "tiptilt_xy_custom",
             },
         },
     }
@@ -303,3 +304,4 @@ def test_expected_output_specs_follow_component_output_aliases():
     assert "wfc_custom" in specs
     assert "wfc2d_custom" in specs
     assert "short_custom" in specs
+    assert specs["tiptilt_xy_custom"]["shape"] == (2,)

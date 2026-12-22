@@ -383,6 +383,7 @@ class SyntheticScienceCamera(ScienceCamera):
         self.peak_dist = float(np.hypot(tip, tilt))
         self.write_stream("strehl", np.array([self.strehl_ratio], dtype=float))
         self.write_stream("tiptilt", np.array([self.peak_dist], dtype=float))
+        self.write_stream("tiptilt_xy", np.array([tip, tilt], dtype=float))
         self.data = np.clip(image, 0.0, np.iinfo(self.image_raw_dtype).max).astype(
             self.image_raw_dtype
         )
