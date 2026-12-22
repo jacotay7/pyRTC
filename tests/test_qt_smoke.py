@@ -11,12 +11,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 
 import numpy as np
 import pytest
 
+from pyrtc import clear_shms
 from pyrtc.qt_compat import require_qt6, unavailable_qt_class
-from testsupport import private_stream
+from testsupport import private_stream, private_synthetic_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SYNTHETIC_CONFIG_PATH = REPO_ROOT / "examples" / "synthetic_shwfs" / "config.yaml"
@@ -284,3 +287,112 @@ def test_manager_gui_apply_sends_only_edited_fields(qapp, tmp_path, monkeypatch)
     finally:
         window.close()
         _process_events(qapp)
+
+
+def _wait_until(app, condition, timeout=30.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        app.processEvents()
+        time.sleep(0.005)
+
+
+@requires_qt6
+def test_manager_gui_stops_the_system_while_a_calibration_runs(qapp, tmp_path, monkeypatch):
+    from pyrtc.gui import main_window
+
+    errors = []
+    main_thread = threading.get_ident()
+
+    def _show_error(_self, title, exc):
+        assert threading.get_ident() == main_thread
+        errors.append((title, exc))
+
+    monkeypatch.setattr(main_window.ManagerMainWindow, "_show_error", _show_error)
+    config_path, names = private_synthetic_config(tmp_path, include_psf=False)
+    window = main_window.ManagerMainWindow(config_path=str(config_path), refresh_ms=50)
+    try:
+        window.build_system()
+        assert not window.build_action.isEnabled()  # the call returned; the build goes on
+        _wait_until(qapp, window.start_action.isEnabled)
+        window.start_system()
+        _wait_until(qapp, window.stop_action.isEnabled)
+
+        loop = window.adapter.manager.get_component("loop")
+        loop.num_iters_im = 10**9  # a calibration that would never end by itself
+        loop.im_round_trip_check = False  # go straight to DOCRIME
+        loop.im_timeout = 2.0
+        window._select_section_from_canvas("loop")
+        window._run_component_function("loop", "compute_im")
+        assert "Running loop.compute_im()" in window.summary_label.text()
+        assert not window.start_action.isEnabled()
+        assert not any(button.isEnabled() for button, _ in window._function_buttons)
+        time.sleep(0.5)
+        _process_events(qapp)
+        assert window._FUNCTION in window._tasks and not errors
+
+        assert window.stop_action.isEnabled()
+        window.stop_system()
+        _wait_until(qapp, lambda: window._SYSTEM not in window._tasks)
+        assert window.adapter.manager.state == "built"
+
+        # Without new frames the calibration gives up, and the system can restart.
+        _wait_until(qapp, lambda: errors)
+        assert errors[0][0] == "Function 'compute_im' failed"
+        assert isinstance(errors[0][1], TimeoutError)
+        _wait_until(qapp, window.start_action.isEnabled)
+    finally:
+        window.close()
+        _process_events(qapp)
+        clear_shms(names.values())
+    assert len(errors) == 1
+
+
+@requires_qt6
+def test_manager_gui_plots_on_the_main_thread(qapp, tmp_path, monkeypatch):
+    from pyrtc.gui import main_window
+
+    config_path, names = private_synthetic_config(tmp_path, include_psf=False)
+    window = main_window.ManagerMainWindow(config_path=str(config_path), refresh_ms=60_000)
+    threads = {}
+    monkeypatch.setattr(
+        window.adapter,
+        "run_component_function",
+        lambda _section, name: threads.setdefault(name, threading.get_ident()),
+    )
+    try:
+        for name in ("plot_im", "flatten"):
+            window._run_component_function("loop", name)
+            _wait_until(qapp, lambda: window._FUNCTION not in window._tasks)
+        assert threads["plot_im"] == threading.get_ident() != threads["flatten"]
+    finally:
+        window.close()
+        _process_events(qapp)
+        clear_shms(names.values())
+
+
+@requires_qt6
+def test_closing_the_manager_gui_ends_a_calibration_before_its_streams_close(qapp, tmp_path):
+    from pyrtc.gui import main_window
+
+    config_path, names = private_synthetic_config(tmp_path, include_psf=False)
+    window = main_window.ManagerMainWindow(config_path=str(config_path), refresh_ms=50)
+    calibration_alive_at_close = []
+    close_adapter = window.adapter.close
+
+    def _close():
+        calibration_alive_at_close.append(window._function_thread.is_alive())
+        close_adapter()
+
+    try:
+        window.start_system()
+        _wait_until(qapp, window.stop_action.isEnabled)
+        window.adapter.manager.get_component("loop").num_iters_im = 10**9
+        window._run_component_function("loop", "compute_im")
+        assert window._function_thread.is_alive()
+        window.adapter.close = _close
+    finally:
+        window.close()
+        _process_events(qapp)
+        clear_shms(names.values())
+    assert calibration_alive_at_close == [False]

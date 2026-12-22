@@ -1039,7 +1039,7 @@ class Loop(Component):
 
             # Get current WFS response
             # I put this first to match CL case
-            slopes = self.read_stream("signal").reshape(slopes.shape)
+            slopes = self.read_stream("signal", timeout=self.im_timeout).reshape(slopes.shape)
 
             # Send random shape to mirror
             self.send_to_wfc(correction)
