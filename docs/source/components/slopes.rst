@@ -216,6 +216,11 @@ and publishes 0 for a sub-aperture with no flux above that threshold.
   reference spot position. Shifts larger than the search window are clamped to
   its edge. The cost grows with ``(2R + 1)^2 * (n - 2R)^2`` per sub-aperture, so
   keep the search radius as small as the expected spot motion allows.
+  ``num_threads`` (default 1) splits the sub-aperture rows over several threads
+  with the same result. It pays off from about 20x20 sub-apertures; for smaller
+  systems the 99th percentile gets worse. Choose no more threads than cores left
+  over by the other components. It needs numba's ``omp`` or ``tbb`` threading
+  layer and falls back to one thread, with a warning, without them.
 
 The reference image is a dark-subtracted WFS frame with the flat (or
 calibration) wavefront applied. Take it once the pipeline is running, then take
@@ -246,6 +251,7 @@ warning once.
     sub_ap_offset_y: 0
     centroider: correlation        # cog | wcog | correlation
     correlation_search_radius: 4
+    num_threads: 4                 # correlation only
     reference_image_file: calib/shwfs_reference.npy
     # wcog_fwhm: 8.0
     # wcog_spot_fwhm: 3.0

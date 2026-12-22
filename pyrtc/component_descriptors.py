@@ -408,6 +408,13 @@ BUILTIN_COMPONENT_DESCRIPTORS: tuple[ComponentDescriptor, ...] = (
                 minimum=1,
             ),
             ConfigFieldDescriptor(
+                "num_threads",
+                "int",
+                "Threads for the correlation centroider; worth it from about 20x20 sub-apertures.",
+                default=1,
+                minimum=1,
+            ),
+            ConfigFieldDescriptor(
                 "reference_image_file",
                 "str",
                 "Path to the SHWFS reference image used by the wcog and correlation centroiders.",

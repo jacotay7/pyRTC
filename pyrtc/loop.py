@@ -454,6 +454,8 @@ class Loop(Component):
     _last_nonfinite_warning = float("-inf")
     # Frames that must agree before check_round_trip treats the signal as settled.
     _ROUND_TRIP_WINDOW = 5
+    # Times a calibration poke that looks late is measured again.
+    _LATE_POKE_RETRIES = 3
 
     def __init__(self, conf) -> None:
         """
@@ -948,13 +950,78 @@ class Loop(Component):
             total += self._next_signal(what="a calibration frame")
         return total / self.num_iters_im
 
-    def _push_pull_response(self, pattern):
-        """Signal response per unit command to ``pattern`` (push minus pull)."""
+    def _push_pull_responses(self, patterns):
+        """Signal response per unit command to each row of ``patterns``.
 
-        delta = self.poke_amp * np.asarray(pattern, dtype=np.float64)
-        plus = self._average_signal(self.flat + delta)
-        minus = self._average_signal(self.flat - delta)
-        return (plus - minus) / (2.0 * self.poke_amp)
+        A corrector or sensor that is late for once makes a poke show the
+        previous command, which would silently corrupt its response. For a
+        linear sensor the push and pull signals of every pattern have the same
+        mean, the flat signal; a late frame moves that mean by twice the error
+        it causes in the response. Pokes whose mean stands out from the others
+        are therefore measured again, with more frames dropped, until two
+        measurements agree (the sensor is not linear there) or the mean fits.
+        With fewer than four patterns there is nothing to compare with.
+        """
+
+        patterns = np.asarray(patterns, dtype=np.float64)
+        num_patterns = patterns.shape[0]
+        responses = np.zeros((self.signal_size, num_patterns), dtype=np.float64)
+        means = np.zeros_like(responses)
+
+        def measure(k):
+            delta = self.poke_amp * patterns[k]
+            plus = self._average_signal(self.flat + delta)
+            minus = self._average_signal(self.flat - delta)
+            return (plus - minus) / (2.0 * self.poke_amp), 0.5 * (plus + minus)
+
+        for k in range(num_patterns):
+            responses[:, k], means[:, k] = measure(k)
+        if num_patterns < 4:
+            return responses
+
+        flat_signal = np.median(means, axis=1)
+        offsets = np.linalg.norm(means - flat_signal[:, None], axis=0)
+        swing = self.poke_amp * float(np.median(np.linalg.norm(responses, axis=0)))
+        limit = max(5.0 * float(np.median(offsets)), 0.01 * swing)
+        suspects = np.flatnonzero(offsets > limit)
+        if not suspects.size:
+            return responses
+
+        component_logger = getattr(self, "logger", logger)
+        settle_frames = getattr(self, "_active_settle_frames", None)
+        base = self.im_settle_frames if settle_frames is None else settle_frames
+        late, unsettled = [], []
+        try:
+            for k in suspects:
+                for attempt in range(1, self._LATE_POKE_RETRIES + 1):
+                    self._active_settle_frames = (attempt + 1) * max(1, base)
+                    response, mean = measure(k)
+                    agrees = np.linalg.norm(mean - means[:, k]) <= limit
+                    responses[:, k], means[:, k] = response, mean
+                    if agrees:
+                        break
+                    if np.linalg.norm(mean - flat_signal) <= limit:
+                        late.append(int(k))
+                        break
+                else:
+                    unsettled.append(int(k))
+        finally:
+            self._active_settle_frames = settle_frames
+        if late:
+            component_logger.warning(
+                "%s of %s calibration pokes were averaged before the signal showed them and were "
+                "measured again (%s); raise im_settle_frames if this happens often",
+                len(late),
+                num_patterns,
+                late,
+            )
+        if unsettled:
+            component_logger.warning(
+                "Calibration pokes %s gave a different signal each time they were measured; "
+                "their part of the interaction matrix is unreliable",
+                unsettled,
+            )
+        return responses
 
     def push_pull_im(self):
         """
@@ -963,15 +1030,12 @@ class Loop(Component):
         Each mode is poked to ``+poke_amp`` and ``-poke_amp`` in turn. After
         each poke ``im_settle_frames`` frames are discarded and ``num_iters_im``
         frames are averaged; the IM column is the difference over
-        ``2 * poke_amp``.
+        ``2 * poke_amp``. Pokes that a late corrector or sensor spoiled are
+        measured again.
         """
         if self.poke_amp <= 0:
             raise ValueError("poke_amp must be positive for push-pull calibration")
-        im = np.zeros((self.signal_size, self.num_modes), dtype=np.float64)
-        for i in range(self.num_modes):
-            pattern = np.zeros(self.num_modes, dtype=np.float64)
-            pattern[i] = 1.0
-            im[:, i] = self._push_pull_response(pattern)
+        im = self._push_pull_responses(np.eye(self.num_modes))
         self.im = im.astype(self.signal_dtype)
         return
 
@@ -1013,9 +1077,7 @@ class Loop(Component):
         if self.poke_amp <= 0:
             raise ValueError("poke_amp must be positive for Hadamard calibration")
         patterns = self.hadamard_patterns(self.num_modes)
-        responses = np.zeros((self.signal_size, patterns.shape[0]), dtype=np.float64)
-        for k, pattern in enumerate(patterns):
-            responses[:, k] = self._push_pull_response(pattern)
+        responses = self._push_pull_responses(patterns)
         im = responses @ patterns / patterns.shape[0]
         self.im = im.astype(self.signal_dtype)
         return

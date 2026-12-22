@@ -104,6 +104,11 @@ After each poke, ``im_settle_frames`` frames (default 1) are discarded before
 ``num_iters_im`` frames are averaged, so frames exposed while the corrector was
 still moving are not used. ``hardware_delay`` adds a fixed wait on top.
 
+On a busy machine a command can now and then reach the signal later than that.
+``push-pull`` and ``hadamard`` recognise such a poke, because the mean of its
+push and pull signals is no longer the flat signal, and measure it again. The
+log says which pokes were late; raise ``im_settle_frames`` if it happens often.
+
 Before calibrating, ``compute_im()`` runs ``check_round_trip()`` (disable with
 ``im_round_trip_check: false``). It flattens the corrector, waits for stable
 signal frames, pokes every mode, waits for the signal to move and settle, then

@@ -11,7 +11,8 @@ import time
 
 import numpy as np
 from typing import Any
-from numba import jit
+import numba
+from numba import jit, prange
 
 from pyrtc.calibration import (
     CalibrationError,
@@ -692,6 +693,90 @@ def _subpixel_minimum_3x3(scores, best_i, best_j, num_shifts):
 
 
 @jit(nopython=True, nogil=True, cache=True, fastmath=True)
+def _shwfs_correlation_row_numba(
+    i: int,
+    image: np.ndarray,
+    slopes: np.ndarray,
+    unaberrated_slopes: np.ndarray,
+    threshold: np.float32,
+    spacing: np.float32,
+    offset_x: int,
+    offset_y: int,
+    int_n: int,
+    templates: np.ndarray,
+    template_flux: np.ndarray,
+    ref_positions: np.ndarray,
+    search_radius: int,
+    window: np.ndarray,
+    scores: np.ndarray,
+):
+    """Slopes of sub-aperture row ``i``; see :func:`compute_slopes_shwfs_correlation_numba`."""
+
+    num_regions = unaberrated_slopes.shape[1]
+    num_shifts = 2 * search_radius + 1
+    core = int_n - 2 * search_radius
+    for j in range(num_regions):
+        start_i = int(round(spacing * i)) + offset_y
+        start_j = int(round(spacing * j)) + offset_x
+        slopes[i, j] = 0.0
+        slopes[i + num_regions, j] = 0.0
+        if (
+            start_i < 0
+            or start_j < 0
+            or start_j + int_n > image.shape[1]
+            or start_i + int_n > image.shape[0]
+        ):
+            continue
+        ref_flux = template_flux[i, j]
+        if ref_flux <= 0:
+            continue
+
+        flux = 0.0
+        for m in range(int_n):
+            for n in range(int_n):
+                value = np.float32(image[start_i + m, start_j + n])
+                if value > threshold:
+                    window[m, n] = value
+                    flux += value
+                else:
+                    window[m, n] = 0.0
+        if flux <= 0:
+            continue
+        scale = np.float32(ref_flux / flux)
+        for m in range(int_n):
+            for n in range(int_n):
+                window[m, n] *= scale
+
+        template = templates[i, j]
+        best = np.inf
+        best_i = search_radius
+        best_j = search_radius
+        for di in range(num_shifts):
+            for dj in range(num_shifts):
+                score = np.float32(0.0)
+                for a in range(core):
+                    row = window[di + a]
+                    template_row = template[a]
+                    for b in range(core):
+                        diff = row[dj + b] - template_row[b]
+                        score += diff * diff
+                scores[di, dj] = score
+                if score < best:
+                    best = score
+                    best_i = di
+                    best_j = dj
+
+        shift_x, shift_y = _subpixel_minimum_3x3(scores, best_i, best_j, num_shifts)
+        shift_x += best_j - search_radius
+        shift_y += best_i - search_radius
+
+        slopes[i, j] = ref_positions[i, j] + shift_x - unaberrated_slopes[i, j]
+        slopes[i + num_regions, j] = (
+            ref_positions[i + num_regions, j] + shift_y - unaberrated_slopes[i + num_regions, j]
+        )
+
+
+@jit(nopython=True, nogil=True, cache=True, fastmath=True)
 def compute_slopes_shwfs_correlation_numba(
     image: np.ndarray,
     slopes: np.ndarray,
@@ -731,71 +816,94 @@ def compute_slopes_shwfs_correlation_numba(
     reference), or outside the image, are set to 0.
     """
 
-    num_regions = unaberrated_slopes.shape[1]
-    num_shifts = 2 * search_radius + 1
-    core = int_n - 2 * search_radius
-    for i in range(num_regions):
-        for j in range(num_regions):
-            start_i = int(round(spacing * i)) + offset_y
-            start_j = int(round(spacing * j)) + offset_x
-            slopes[i, j] = 0.0
-            slopes[i + num_regions, j] = 0.0
-            if (
-                start_i < 0
-                or start_j < 0
-                or start_j + int_n > image.shape[1]
-                or start_i + int_n > image.shape[0]
-            ):
-                continue
-            ref_flux = template_flux[i, j]
-            if ref_flux <= 0:
-                continue
-
-            flux = 0.0
-            for m in range(int_n):
-                for n in range(int_n):
-                    value = np.float32(image[start_i + m, start_j + n])
-                    if value > threshold:
-                        window[m, n] = value
-                        flux += value
-                    else:
-                        window[m, n] = 0.0
-            if flux <= 0:
-                continue
-            scale = np.float32(ref_flux / flux)
-            for m in range(int_n):
-                for n in range(int_n):
-                    window[m, n] *= scale
-
-            template = templates[i, j]
-            best = np.inf
-            best_i = search_radius
-            best_j = search_radius
-            for di in range(num_shifts):
-                for dj in range(num_shifts):
-                    score = np.float32(0.0)
-                    for a in range(core):
-                        row = window[di + a]
-                        template_row = template[a]
-                        for b in range(core):
-                            diff = row[dj + b] - template_row[b]
-                            score += diff * diff
-                    scores[di, dj] = score
-                    if score < best:
-                        best = score
-                        best_i = di
-                        best_j = dj
-
-            shift_x, shift_y = _subpixel_minimum_3x3(scores, best_i, best_j, num_shifts)
-            shift_x += best_j - search_radius
-            shift_y += best_i - search_radius
-
-            slopes[i, j] = ref_positions[i, j] + shift_x - unaberrated_slopes[i, j]
-            slopes[i + num_regions, j] = (
-                ref_positions[i + num_regions, j] + shift_y - unaberrated_slopes[i + num_regions, j]
-            )
-
+    for i in range(unaberrated_slopes.shape[1]):
+        _shwfs_correlation_row_numba(
+            i,
+            image,
+            slopes,
+            unaberrated_slopes,
+            threshold,
+            spacing,
+            offset_x,
+            offset_y,
+            int_n,
+            templates,
+            template_flux,
+            ref_positions,
+            search_radius,
+            window,
+            scores,
+        )
     return slopes
+
+
+@jit(nopython=True, nogil=True, cache=True, fastmath=True, parallel=True)
+def compute_slopes_shwfs_correlation_parallel_numba(
+    image: np.ndarray,
+    slopes: np.ndarray,
+    unaberrated_slopes: np.ndarray,
+    threshold: np.float32,
+    spacing: np.float32,
+    offset_x: int,
+    offset_y: int,
+    int_n: int,
+    templates: np.ndarray,
+    template_flux: np.ndarray,
+    ref_positions: np.ndarray,
+    search_radius: int,
+    windows: np.ndarray,
+    row_scores: np.ndarray,
+):
+    """Multi-threaded :func:`compute_slopes_shwfs_correlation_numba`, same result.
+
+    Splits the sub-aperture rows over ``numba.get_num_threads()`` threads.
+    ``windows`` and ``row_scores`` hold one scratch buffer per row. Call it only
+    with a thread-safe numba threading layer (:func:`threadsafe_numba_layer`):
+    the WFS thread may run a parallel kernel at the same time.
+    """
+
+    for i in prange(unaberrated_slopes.shape[1]):
+        _shwfs_correlation_row_numba(
+            i,
+            image,
+            slopes,
+            unaberrated_slopes,
+            threshold,
+            spacing,
+            offset_x,
+            offset_y,
+            int_n,
+            templates,
+            template_flux,
+            ref_positions,
+            search_radius,
+            windows[i],
+            row_scores[i],
+        )
+    return slopes
+
+
+def threadsafe_numba_layer() -> str | None:
+    """Return numba's threading layer if several threads may use it at once.
+
+    numba picks one layer per process at the first parallel call. With its
+    fallback, ``workqueue``, two threads that run parallel kernels at the same
+    time crash the process; ``omp`` and ``tbb`` are safe. This starts the layer,
+    asking for a safe one unless ``NUMBA_THREADING_LAYER`` names one, and returns
+    ``None`` when none is available.
+    """
+
+    configured = numba.config.THREADING_LAYER
+    if configured == "default":
+        numba.config.THREADING_LAYER = "threadsafe"
+    try:
+        numba.get_num_threads()  # starts the layer
+        layer = numba.threading_layer()
+    except ValueError:
+        return None  # no safe layer; the restored setting still allows workqueue
+    finally:
+        numba.config.THREADING_LAYER = configured
+    return layer if layer in ("omp", "tbb") else None
 
 
 def parse_pupil_location(location) -> tuple[int, int]:
@@ -872,6 +980,9 @@ class SlopesProcess(Component):
     correlation_search_radius : int, optional
         Correlation search half-width in pixels. Default is a quarter of the
         sub-aperture size (at least 1).
+    num_threads : int, optional
+        Threads for the ``"correlation"`` centroider. Default is 1. Needs numba's
+        ``omp`` or ``tbb`` threading layer.
     reference_image_file : str, optional
         File holding the SHWFS reference image used by ``"correlation"``
         (templates) and ``"wcog"`` (weight centres). Default is "".
@@ -1767,12 +1878,53 @@ class SlopesProcess(Component):
         self._shwfs_slopes = np.zeros(self.ref_slopes.shape, dtype=np.float32)
         self._shwfs_centre_positions = np.zeros(self.ref_slopes.shape, dtype=np.float32)
         self._wcog_weights_cache = None
-        self._corr_window = np.empty((int_n, int_n), dtype=np.float32)
+        self._corr_windows = np.empty((int(self.num_regions), int_n, int_n), dtype=np.float32)
+        self.num_threads = set_from_config(conf, "num_threads", 1)
         self._shwfs_products = None
         self._warned_missing_reference = False
         self.reference_image = None
         if self.reference_image_file:
             self.load_reference_image()
+
+    @property
+    def num_threads(self) -> int:
+        """Threads the correlation centroider uses (1 when more are not possible)."""
+
+        return self._num_threads
+
+    @num_threads.setter
+    def num_threads(self, requested) -> None:
+        self._num_threads = self._usable_threads(requested)
+
+    def _usable_threads(self, requested) -> int:
+        """Return how many threads the centroider may use, at most ``requested``."""
+
+        requested = int(requested)
+        if requested < 1:
+            raise ValueError(f"slopes: 'num_threads' must be >= 1, got {requested}")
+        if requested == 1:
+            return 1
+        component_logger = getattr(self, "logger", logger)
+        if self.centroider != "correlation":
+            component_logger.warning(
+                "slopes: num_threads applies to the correlation centroider only; ignoring it"
+            )
+            return 1
+        if threadsafe_numba_layer() is None:
+            component_logger.warning(
+                "slopes: num_threads=%s needs numba's omp or tbb threading layer, and neither "
+                "is available; using one thread",
+                requested,
+            )
+            return 1
+        available = int(numba.config.NUMBA_NUM_THREADS)
+        if requested > available:
+            component_logger.warning(
+                "slopes: num_threads=%s exceeds the %s threads numba may use",
+                requested,
+                available,
+            )
+        return min(requested, available)
 
     def _correlation_radius(self) -> int:
         """Return the validated correlation search radius."""
@@ -1867,7 +2019,7 @@ class SlopesProcess(Component):
             templates,
             template_flux,
         )
-        scores = np.empty((2 * radius + 1, 2 * radius + 1), dtype=np.float64)
+        scores = np.empty((n_reg, 2 * radius + 1, 2 * radius + 1), dtype=np.float64)
         products = (
             reference_image,
             threshold,
@@ -2014,7 +2166,7 @@ class SlopesProcess(Component):
             self._shwfs_slopes.fill(0.0)
             return self._shwfs_slopes
         _, _, radius, ref_positions, templates, template_flux, scores = products
-        return compute_slopes_shwfs_correlation_numba(
+        args = (
             image,
             self._shwfs_slopes,
             self.ref_slopes,
@@ -2027,9 +2179,18 @@ class SlopesProcess(Component):
             template_flux,
             ref_positions,
             radius,
-            self._corr_window,
-            scores,
         )
+        if self.num_threads == 1:
+            return compute_slopes_shwfs_correlation_numba(*args, self._corr_windows[0], scores[0])
+        # The number of threads is a setting of the calling thread.
+        previous = numba.get_num_threads()
+        numba.set_num_threads(self.num_threads)
+        try:
+            return compute_slopes_shwfs_correlation_parallel_numba(
+                *args, self._corr_windows, scores
+            )
+        finally:
+            numba.set_num_threads(previous)
 
     def compute_signal(self):
         """

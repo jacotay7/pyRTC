@@ -218,6 +218,8 @@ def test_loop_converges_through_the_splitter_under_the_manager(tmp_path):
     }
     config["wfs"]["input_streams"]["wfc"] = dm_stream  # the WFS sees the DM, not the loop
     config["loop"]["num_iters_im"] = 400  # DOCRIME needs enough frames
+    # The splitter adds a hop, so the lag can be more than the example's 1 frame.
+    config["loop"]["delay"] = 0  # use the measured round trip
     for key in ("component_classes", "component_files"):
         config.get("manager", {}).get(key, {}).pop("wfc", None)
     yaml.safe_dump(config, open(config_path, "w"))

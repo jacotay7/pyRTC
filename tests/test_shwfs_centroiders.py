@@ -1,6 +1,9 @@
 """Accuracy and behaviour tests for the SHWFS centroiding algorithms (#59)."""
 
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -429,6 +432,51 @@ def test_wcog_centroider_through_compute_signal(known_shifts):
     np.testing.assert_allclose(_signal(proc, image), _truth(ref_shift + 0.3), atol=5e-3)
 
 
+def test_correlation_on_several_threads_gives_the_same_slopes(known_shifts, caplog):
+    """num_threads changes the speed only (#104)."""
+    if sp.threadsafe_numba_layer() is None or sp.numba.config.NUMBA_NUM_THREADS < 2:
+        pytest.skip("numba has no thread-safe threading layer or only one thread here")
+    rng = np.random.default_rng(1)
+    image = (_spot_image(N_REG, INT_N, known_shifts) + rng.normal(0, 2, (48, 48))).astype(
+        np.float32
+    )
+    signals = {}
+    for num_threads in (1, 2):
+        proc = _shwfs_process({"centroider": "correlation", "num_threads": num_threads})
+        assert proc.num_threads == num_threads
+        proc.set_reference_image(_spot_image(N_REG, INT_N, np.zeros_like(known_shifts)))
+        before = sp.numba.get_num_threads()
+        signals[num_threads] = _signal(proc, image).copy()
+        assert sp.numba.get_num_threads() == before
+    assert np.any(signals[1])
+    np.testing.assert_array_equal(signals[2], signals[1])
+
+    with pytest.raises(ValueError, match="num_threads"):
+        proc.num_threads = 0
+    with caplog.at_level(logging.WARNING):
+        assert _shwfs_process({"num_threads": 2}).num_threads == 1
+        proc.num_threads = 10_000
+    assert "correlation centroider only" in caplog.text
+    assert proc.num_threads == sp.numba.config.NUMBA_NUM_THREADS
+
+
+def test_threads_are_refused_without_a_thread_safe_layer():
+    """numba's workqueue layer crashes when two threads run parallel kernels."""
+    code = (
+        "import numba; from pyrtc import slopes_process as sp; "
+        "assert sp.threadsafe_numba_layer() is None; "
+        "assert numba.threading_layer() == 'workqueue'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "NUMBA_THREADING_LAYER": "workqueue"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_correlation_centroider_reference_lifecycle(tmp_path, known_shifts, caplog):
     proc = _shwfs_process({"centroider": "correlation", "correlation_search_radius": 3})
     image = _spot_image(N_REG, INT_N, known_shifts)
@@ -469,7 +517,7 @@ def test_correlation_centroider_reference_lifecycle(tmp_path, known_shifts, capl
     _, threshold, radius, _, templates, _, scores = proc._shwfs_products
     assert (threshold, radius) == (1.0, 2)
     assert templates.shape[-1] == INT_N - 4
-    assert scores.shape == (5, 5)
+    assert scores.shape == (N_REG, 5, 5)
 
     # An invalid runtime radius is rejected before any kernel runs.
     proc.correlation_search_radius = 6
