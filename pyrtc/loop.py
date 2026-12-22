@@ -1784,7 +1784,7 @@ class Loop(Component):
             correction=current_correction, slopes=residual_slopes
         )
         new_correction[self.num_active_modes :] = 0
-        self.send_to_wfc(self._limit_correction(new_correction))
+        self.send_to_wfc(self._limit_correction(new_correction), slopes=residual_slopes)
 
         return
 
@@ -1918,8 +1918,8 @@ class Loop(Component):
                 .reshape(self.docrime_buffer[0].shape)
             )
 
-            # Adds to end of buffer (i.e. pos -1)
-            add_to_buffer(self.docrime_buffer, rand_shape)
+            unperturbed = correction.copy()
+            unperturbed[self.num_active_modes :] = 0
 
             rand_shape = rand_shape.astype(correction.dtype).reshape(correction.shape)
 
@@ -1929,6 +1929,14 @@ class Loop(Component):
                 correction[self.num_active_modes :] = rand_shape[self.num_active_modes :]
             else:
                 correction = rand_shape
+
+            if self._correction_limits is not None:
+                correction = self._limit_correction(correction)
+                # Correlate with the perturbation that is left after clipping.
+                rand_shape = correction - unperturbed
+
+            # Adds to end of buffer (i.e. pos -1)
+            add_to_buffer(self.docrime_buffer, rand_shape.reshape(self.docrime_buffer[0].shape))
 
             # Send our new pertubation to the WFC
             self.write_stream("wfc", correction)
@@ -1943,21 +1951,62 @@ class Loop(Component):
             self.write_stream("wfc", correction)
         return
 
+    def start_closed_loop_docrime(self):
+        """
+        Start measuring the interaction matrix while the loop runs.
+
+        Clears any earlier measurement. From then on every correction carries a
+        random perturbation of up to +/-``poke_amp`` per mode, within
+        ``absolute_limits``, and each signal frame is correlated with the
+        perturbation sent ``delay`` frames earlier (0: the round trip measured
+        by :meth:`check_round_trip`). Call :meth:`solve_docrime` once enough
+        frames have passed, and :meth:`stop_closed_loop_docrime` to end it.
+        """
+
+        if self.poke_amp <= 0:
+            raise ValueError("poke_amp must be positive for closed-loop DOCRIME")
+        self.cl_docrime = False
+        self.docrime_buffer = np.zeros(
+            (1 + self._docrime_lag(), self.num_modes, 1), dtype=self.wfc_dtype
+        )
+        self.docrime_cross = np.zeros((self.signal_size, self.num_modes), dtype=np.float64)
+        self.docrime_auto = np.zeros((self.num_modes, self.num_modes), dtype=np.float64)
+        self.num_iters_dc = 0
+        self.cl_docrime = True
+
+    def stop_closed_loop_docrime(self):
+        """Stop perturbing the corrections. The measurement is kept for :meth:`solve_docrime`."""
+
+        self.cl_docrime = False
+
     def solve_docrime(self):
+        """
+        Solve the closed-loop DOCRIME measurement for the interaction matrix.
+
+        The result is kept on ``cl_dcim`` and returned; the loop keeps using
+        its current matrices. With an ``im_file`` configured it is also saved
+        next to it, as ``<im_file>_CL_docrime``, for :meth:`load_im`.
+        """
 
         component_logger = getattr(self, "logger", logger)
         try:
+            if self.num_iters_dc < 1:
+                raise RuntimeError(
+                    "No closed-loop DOCRIME frames recorded; call start_closed_loop_docrime() "
+                    "and run the loop first"
+                )
             self.cl_dcim = (self.docrime_cross / self.num_iters_dc) @ np.linalg.inv(
                 self.docrime_auto / self.num_iters_dc
             )
-            tmp_file_path = get_tmp_filepath(self.im_file, unique_str="CL_docrime")
-            component_logger.info("Saving DOCRIME matrix to %s", tmp_file_path)
-            np.save(tmp_file_path, self.cl_dcim)
+            if self.im_file:
+                tmp_file_path = get_tmp_filepath(self.im_file, unique_str="CL_docrime")
+                component_logger.info("Saving DOCRIME matrix to %s", tmp_file_path)
+                save_calibration(tmp_file_path, self.cl_dcim, "interaction_matrix")
         except Exception:
             component_logger.exception("Failed to solve DOCRIME interaction matrix")
             raise
 
-        return
+        return self.cl_dcim
 
     def plot_im(self):
         """Plot the interaction matrix. Returns the figure (not shown)."""

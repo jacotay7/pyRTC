@@ -597,6 +597,58 @@ def test_watchdog_flags_a_stale_signal_and_applies_its_action(action, running, f
         signal.close()
 
 
+@pytest.mark.parametrize("worker", ["leaky_integrator", "standard_integrator_pol"])
+def test_closed_loop_docrime_measures_the_im_within_the_limits(worker, tmp_path):
+    true_im = _true_im()
+    signal, wfc = private_stream("signal", (12,), "f4"), private_stream("wfc", (6,), "f4")
+    signal.write(np.zeros(12, dtype=np.float32))
+    wfc.write(np.zeros(6, dtype=np.float32))
+    loop = loop_mod.Loop(
+        {
+            "input_streams": {"signal": signal.name},
+            "output_streams": {"wfc": wfc.name},
+            "functions": [],
+            "gain": 0.3,
+            "poke_amp": 0.1,
+            "delay": 1,
+            "absolute_limits": [-0.55, 0.55],
+            "im_file": "",
+        }
+    )
+    aberration = np.array([0.5, -0.5, 0.2, 0.0, 0.1, 0.0], dtype=np.float32)
+    largest = 0.0
+    try:
+        loop.im = 1.2 * true_im  # a slightly wrong calibration still closes the loop
+        loop.compute_cm()
+        with pytest.raises(RuntimeError, match="start_closed_loop_docrime"):
+            loop.solve_docrime()
+        loop.start_closed_loop_docrime()
+        for _ in range(3000):
+            signal.write(true_im @ (aberration + wfc.read()))
+            getattr(loop, worker)()
+            largest = max(largest, float(np.abs(wfc.read()).max()))
+        assert loop.num_iters_dc == 3000
+        assert largest <= 0.55 + 1e-6
+
+        assert loop.solve_docrime() is loop.cl_dcim  # no im_file: nothing is written
+        error = np.linalg.norm(loop.cl_dcim - true_im) / np.linalg.norm(true_im)
+        assert error < 0.1
+
+        loop.im_file = str(tmp_path / "im.npy")
+        loop.solve_docrime()
+        loop.load_im(str(tmp_path / "im_CL_docrime.npy"))
+        np.testing.assert_allclose(loop.im, loop.cl_dcim, rtol=1e-6)
+
+        loop.stop_closed_loop_docrime()
+        signal.write(true_im @ (aberration + wfc.read()))
+        getattr(loop, worker)()
+        assert loop.num_iters_dc == 3000
+        loop.start_closed_loop_docrime()  # starts over
+        assert loop.num_iters_dc == 0 and not loop.docrime_cross.any()
+    finally:
+        loop.close()
+
+
 def test_watchdog_disabled_blocks_as_before():
     loop, signal = _watchdog_loop(timeout=None)
     try:

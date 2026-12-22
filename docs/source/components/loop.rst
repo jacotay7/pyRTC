@@ -113,6 +113,23 @@ round trip never completes within ``im_timeout`` seconds (default 30), a
 ``check_round_trip()`` yourself before other steps that need the live
 pipeline, such as taking reference slopes.
 
+Closed-Loop DOCRIME
+~~~~~~~~~~~~~~~~~~~
+
+The IM can also be measured while the loop runs, from small random
+perturbations (up to ``poke_amp`` per mode) added to its corrections:
+
+.. code-block:: python
+
+  loop.start_closed_loop_docrime()   # the loop must be running
+  ...                                # let it run for a few thousand frames
+  loop.stop_closed_loop_docrime()
+  im = loop.solve_docrime()
+
+The perturbed corrections stay within ``absolute_limits``. ``solve_docrime``
+does not change the IM the loop uses. With an ``im_file`` configured it saves
+the result as ``<im_file>_CL_docrime``, which ``load_im`` reads.
+
 Safety Watchdog
 ---------------
 
