@@ -31,6 +31,7 @@ from pyrtc.utils import (
     compute_fwhm_dark_subtracted_image,
     generate_circular_aperture_mask,
     set_from_config,
+    shwfs_geometry,
 )
 
 logger = get_logger(__name__)
@@ -1155,8 +1156,9 @@ class SlopesProcess(Component):
             elif self.wfs_type == "shwfs":
                 self.shwfs_contrast = set_from_config(self.conf, "contrast", 0.0)
                 self.sub_ap_spacing = self.conf["sub_ap_spacing"]
-                self.region_size = int(np.round(self.sub_ap_spacing, 0))
-                self.num_regions = min(self.image_shape) // self.region_size
+                self.region_size, self.num_regions = shwfs_geometry(
+                    self.image_shape, self.sub_ap_spacing
+                )
                 self.offset_x = self.conf["sub_ap_offset_x"]
                 self.offset_y = self.conf["sub_ap_offset_y"]
                 # xvals[m, n] is the x (column) coordinate of pixel (m, n).
