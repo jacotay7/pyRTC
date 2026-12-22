@@ -805,6 +805,45 @@ def test_absolute_limits_stop_integrator_windup():
     assert frames_to_leave_limit([-np.inf, np.inf]) == 197
 
 
+def _pid_loop(num_modes, **gains):
+    loop = _streamed_loop(num_modes)
+    loop.p_gain, loop.i_gain, loop.d_gain = 0.0, 0.0, 0.0
+    loop.control_limits = [-1.0, 1.0]
+    loop.integral_limits = [-np.inf, np.inf]
+    loop.derivative_filter = 1.0
+    loop.integral = 0
+    loop.previous_wf_error = np.zeros(num_modes, dtype=np.float32)
+    loop.previous_derivative = np.zeros(num_modes, dtype=np.float32)
+    loop.control_output = np.zeros(num_modes, dtype=np.float32)
+    for name, value in gains.items():
+        setattr(loop, name, value)
+    return loop
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_pid_integral_unwinds_when_the_error_reverses(sign):
+    loop = _pid_loop(1, i_gain=1.0)
+    try:
+        _iterate(loop, "pid_integrator", [0.6 * sign], frames=10)
+        assert np.allclose(loop.integral, 1.2 * sign)  # stopped once the output saturated
+        assert np.allclose(loop.control_output, sign)
+        _iterate(loop, "pid_integrator", [-0.6 * sign])
+        assert np.allclose(loop.integral, 0.6 * sign, atol=1e-6)
+        _iterate(loop, "pid_integrator", [-0.6 * sign], frames=2)
+        assert np.allclose(loop.control_output, -0.6 * sign, atol=1e-6)
+    finally:
+        loop.close()
+
+
+def test_pid_saturation_does_not_stop_other_modes():
+    loop = _pid_loop(2, p_gain=1.0, i_gain=0.1)
+    try:
+        _iterate(loop, "pid_integrator", [5.0, 0.1], frames=6)
+        assert np.allclose(loop.integral, [5.0, 0.6])
+    finally:
+        loop.close()
+
+
 def test_absolute_limits_default_is_unlimited_and_free():
     loop = _streamed_loop()
     assert loop.absolute_limits == (-np.inf, np.inf)
