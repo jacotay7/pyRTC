@@ -80,7 +80,7 @@ GitHub Actions runs on pull requests into ``dev`` and ``main`` and on pushes to
     checks and the perf smoke gate;
   - ``smoke-system-notebook`` runs the end-to-end system tests and notebooks;
   - ``free-threaded`` runs the suite on 3.14t with ``PYTHON_GIL=0``, without
-    ``tests/system``;
+    the Qt smoke tests;
   - ``aarch64`` runs the whole suite, system tests included, on an ARM64
     runner (``ubuntu-24.04-arm``), where memory ordering and pyshmem's atomics
     differ from x86;
@@ -288,7 +288,7 @@ Prefer `PYRTC_LOG_DIR` for multiprocess runs so parent and child processes write
 Error-Handling Policy
 ---------------------
 
-For `1.0.x`, prefer explicit, conservative behavior in non-real-time paths.
+Prefer explicit, conservative behavior in non-real-time paths.
 
 Raise exceptions when:
 
@@ -425,7 +425,7 @@ For hardware integrations:
 Support Posture
 ---------------
 
-The most stable public surface for `1.0.x` is:
+The most stable public surface is:
 
 - installation as `pyrtcao`
 - runtime import as `pyrtc`
@@ -440,7 +440,7 @@ Areas that still need target-environment validation before operational use:
 - multi-process deployment details
 - platform-specific driver and device behavior
 
-Current platform stance for the `1.x` releases:
+Current platform stance:
 
 - Linux is the primary supported operating system.
 - macOS and Windows smoke jobs are useful compatibility signal, but they are not the primary release target.

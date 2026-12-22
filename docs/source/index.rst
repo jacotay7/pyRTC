@@ -9,7 +9,7 @@ Welcome to pyrtc's documentation!
 `pyrtc <https://github.com/jacotay7/pyRTC>`_ is a Python toolkit for adaptive optics real-time control.
 It is aimed at simulation-driven AO development, laboratory integration work, and controller research where a component-oriented Python stack is useful.
 
-For the first stable release series:
+Names and platforms:
 
 - PyPI distribution name: ``pyrtcao``
 - Python import name: ``pyrtc``
@@ -31,7 +31,7 @@ pyrtc is an open-source, community-driven Python package for real-time control o
 - **Abstraction of Core AO System Components:** Facilitate support for a broad range of AO system architectures.
 - **Open Library of API Examples:** Provide a library of examples for common hardware APIs used by the community to save time implementing basic hardware interactions.
 - **Real-Time Monitoring and Interface Flexibility:** Support real-time access to intermediate data products, text-based user interaction, and straightforward integration with user-built GUIs.
-- **Portable Development Workflow:** Keep the simulator and component model usable across environments while treating Linux as the primary operational target for `1.0.x`.
+- **Portable Development Workflow:** Keep the simulator and component model usable across environments while treating Linux as the primary operational target.
 
 .. toctree::
   :maxdepth: 1
@@ -77,19 +77,6 @@ Citing pyrtc
 To cite this project in publications:
 
 The project paper is currently under review. Until the formal citation is finalized, cite the repository directly if your publication workflow requires an immediate reference.
-
-.. .. code-block:: bibtex
-
-..   @article{stable-baselines3,
-..     author  = {Antonin Raffin and Ashley Hill and Adam Gleave and Anssi Kanervisto and Maximilian Ernestus and Noah Dormann},
-..     title   = {Stable-Baselines3: Reliable Reinforcement Learning Implementations},
-..     journal = {Journal of Machine Learning Research},
-..     year    = {2021},
-..     volume  = {22},
-..     number  = {268},
-..     pages   = {1-8},
-..     url     = {http://jmlr.org/papers/v22/20-1364.html}
-..   }
 
 Contributing
 ------------

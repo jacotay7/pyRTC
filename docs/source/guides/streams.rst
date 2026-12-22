@@ -118,7 +118,7 @@ Platform notes
 Streams persist across process exits on Linux (POSIX shared memory), which is
 what hard-RTC relies on for component restarts. **On Windows, named shared
 memory is freed when the last handle closes**, so streams do not survive
-their producer: treat Windows as soft-RTC-only for the 1.x line.
+their producer: treat Windows as soft-RTC only.
 
 ImageStreamIO (milk / CACAO) bridge
 -----------------------------------
