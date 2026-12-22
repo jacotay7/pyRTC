@@ -16,6 +16,24 @@ def test_downsample_and_rotate_helpers():
     assert rot.shape == img.shape
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.float32])
+@pytest.mark.parametrize("size", [8, 9])
+def test_rotation_by_right_angles_keeps_every_pixel(dtype, size):
+    img = np.arange(1, size * size + 1, dtype=dtype).reshape(size, size) - 20
+    for turns in (-1, 0, 1, 2, 3):
+        rotated = wfs_mod.rotate_image_jit(img, np.radians(90.0 * turns))
+        assert rotated.dtype == dtype
+        # Positive angles go from +x (columns) towards +y (rows).
+        np.testing.assert_allclose(rotated, np.rot90(img, -turns), atol=1e-3)
+
+
+def test_rotated_integer_images_are_rounded_not_truncated():
+    img = np.random.default_rng(1).integers(-500, 500, size=(16, 24)).astype(np.int32)
+    exact = wfs_mod.rotate_image_jit(img.astype(np.float64), np.radians(30.0))
+    rotated = wfs_mod.rotate_image_jit(img, np.radians(30.0))
+    assert np.abs(rotated - exact).max() <= 0.5 + 1e-6
+
+
 def test_wavefront_sensor_basic(monkeypatch, tmp_path):
     from testsupport import private_stream
 
