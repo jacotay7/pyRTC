@@ -51,7 +51,9 @@ The base install is the soft-RTC core. Optional extras:
 	pip install pyrtcao[specula]       # SPECULA simulator (examples/shwfs, examples/pywfs)
 	pip install pyrtcao[genicam]       # GenICam (GigE/USB3 Vision) camera adapters
 	pip install pyrtcao[micromanager]  # Micro-Manager camera adapters
-	pip install pyrtcao[hardware]      # PI, Spinnaker (rotpy) and XIMEA SDKs for those adapters
+	pip install pyrtcao[ximea]         # XIMEA camera adapter (ximea-py)
+	pip install pyrtcao[spinnaker]     # Spinnaker camera adapter (rotpy; wheels for Python 3.10-3.11 only)
+	pip install pyrtcao[pi]            # PI modulator (pipython)
 
 A feature whose extra is missing raises an ``ImportError`` naming the extra.
 The ``viewer`` and ``gui`` extras install Qt6 through `qtpy` with PySide6.
