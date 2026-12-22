@@ -43,6 +43,7 @@ DEFAULT_STREAMS = (
     "psf_long",
     "strehl",
     "tiptilt",
+    "tiptilt_xy",
 )
 
 _SOFT_EXAMPLE_PATH = Path(__file__).with_name("synthetic_shwfs_soft_rtc_example.py")

@@ -183,3 +183,27 @@ def test_estimate_strehl_without_flux_is_zero():
     model = _gaussian_psf(1.5)
     assert sci_mod.estimate_strehl(np.zeros_like(model), model) == 0.0
     assert sci_mod.estimate_strehl(model, np.zeros_like(model)) == 0.0
+
+
+def test_tiptilt_xy_gives_the_direction_of_the_offset(monkeypatch):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(sci_mod, "create_stream", private_stream)
+    conf = {
+        "name": "psf",
+        "width": 41,
+        "height": 33,
+        "dark_count": 1,
+        "integration": 1,
+        "functions": [],
+    }
+    cam = sci_mod.ScienceCamera(conf)
+    model = np.zeros((33, 41))
+    model[:, 4:37] = 1000 * _gaussian_psf(1.5)
+    cam.set_model_psf(model)
+    # 3 columns to the right and 4 rows up.
+    cam.psf_long.write(np.roll(model, (-4, 3), axis=(0, 1)))
+    cam.compute_strehl()
+    np.testing.assert_allclose(cam._stream_object("tiptilt_xy").read(), [3, -4], atol=0.05)
+    np.testing.assert_allclose(cam._stream_object("tiptilt").read(), [5], atol=0.05)
+    cam.close()

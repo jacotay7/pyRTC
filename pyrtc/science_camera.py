@@ -97,7 +97,9 @@ class ScienceCamera(Component):
     strehl_shm : pyshmem.SharedMemory
         Shared memory object for the Strehl ratio.
     tip_tilt_shm : pyshmem.SharedMemory
-        Shared memory object for the tip-tilt.
+        Shared memory object for the tip-tilt distance.
+    tip_tilt_xy_shm : pyshmem.SharedMemory
+        Shared memory object for the tip-tilt offset ``[x, y]``.
     data : numpy.ndarray
         Data array for the image.
     dark : numpy.ndarray
@@ -166,6 +168,7 @@ class ScienceCamera(Component):
             )
             self.strehl_shm = create_stream(_output_name("strehl"), (1,), float)
             self.tip_tilt_shm = create_stream(_output_name("tiptilt"), (1,), float)
+            self.tip_tilt_xy_shm = create_stream(_output_name("tiptilt_xy"), (2,), float)
 
             self.data = np.zeros(self.image_shape, dtype=self.image_raw_dtype)
             self.dark = np.zeros(self.image_shape, dtype=self.image_dtype)
@@ -185,6 +188,7 @@ class ScienceCamera(Component):
             self.register_output_stream("psf_long", self.psf_long)
             self.register_output_stream("strehl", self.strehl_shm)
             self.register_output_stream("tiptilt", self.tip_tilt_shm)
+            self.register_output_stream("tiptilt_xy", self.tip_tilt_xy_shm)
             self.logger.info(
                 "Initialized science camera name=%s image_shape=%s integration=%s",
                 self.name,
@@ -544,6 +548,10 @@ class ScienceCamera(Component):
         If your model PSF is taken empirically, then the Strehl ratio is not absolute, and should only be
         used as a relative measurement for focal plane feedback.
 
+        ``tiptilt_xy`` gets the offset ``[x, y]`` (columns, rows) of the PSF centroid from the model
+        PSF's, in pixels, and ``tiptilt`` its length. Both need a model PSF; without one they are
+        measured from pixel ``[0, 0]``.
+
         Parameters
         ----------
         median_filter_size : int, optional
@@ -566,10 +574,12 @@ class ScienceCamera(Component):
         )
 
         self.strehl_ratio = estimate_strehl(current, model)
-        self.peak_dist = np.linalg.norm(centroid(current) - centroid(self.model))
+        offset = centroid(current) - centroid(self.model)
+        self.peak_dist = np.linalg.norm(offset)
 
         self.write_stream("strehl", np.array([self.strehl_ratio], dtype=float))
         self.write_stream("tiptilt", np.array([self.peak_dist], dtype=float))
+        self.write_stream("tiptilt_xy", offset)
 
         return self.strehl_ratio
 

@@ -96,6 +96,12 @@ def test_synthetic_science_camera_updates_strehl_from_signal(monkeypatch):
     assert high_strehl > low_strehl
     assert sharp_peak > blurred_peak
 
+    # Half the slopes are x, half y.
+    streams["signal"].write(np.repeat(np.float32([0.5, -0.25]), 16))
+    camera.expose()
+    gain = camera.tip_tilt_gain
+    np.testing.assert_allclose(streams["tiptilt_xy"].read(), [0.5 * gain, -0.25 * gain])
+
 
 def test_synthetic_shwfs_supports_downsampling(monkeypatch):
     """With downsample_factor D the raw frame is D x larger, and downsampling
