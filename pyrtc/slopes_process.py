@@ -715,7 +715,9 @@ def build_shwfs_correlation_templates_numba(
                 for b in range(core):
                     templates[i, j, a, b] = 0.0
             if (
-                start_j + int_n > reference_image.shape[1]
+                start_i < 0
+                or start_j < 0
+                or start_j + int_n > reference_image.shape[1]
                 or start_i + int_n > reference_image.shape[0]
             ):
                 continue
@@ -830,7 +832,12 @@ def compute_slopes_shwfs_correlation_numba(
             start_j = int(round(spacing * j)) + offset_x
             slopes[i, j] = 0.0
             slopes[i + num_regions, j] = 0.0
-            if start_j + int_n > image.shape[1] or start_i + int_n > image.shape[0]:
+            if (
+                start_i < 0
+                or start_j < 0
+                or start_j + int_n > image.shape[1]
+                or start_i + int_n > image.shape[0]
+            ):
                 continue
             ref_flux = template_flux[i, j]
             if ref_flux <= 0:

@@ -509,6 +509,12 @@ class WavefrontCorrector(Component):
                 self.logger.info("No M2C file or basis configured; using identity basis")
                 return
 
+            expected = (self.num_actuators, int(self.correction_vector.shape[0]))
+            if tuple(M2C.shape) != expected:
+                raise ValueError(
+                    f"M2C file {filename} has shape {M2C.shape}; this corrector needs "
+                    f"(num_actuators, num_modes) = {expected}"
+                )
             self.set_m2c(M2C)
             self.m2c_source = "file"
             self.logger.info("Loaded M2C matrix from %s", filename)

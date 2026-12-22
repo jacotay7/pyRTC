@@ -302,6 +302,20 @@ def test_correlation_clamps_shifts_beyond_search_window():
     assert abs(out[1, 0]) < 0.05
 
 
+@pytest.mark.parametrize("centroider", ["cog", "wcog", "correlation"])
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_sub_apertures_before_the_image_edge_read_zero(centroider, axis):
+    """A negative offset used to wrap around to the other side of the image."""
+    image = np.random.default_rng(0).uniform(1.0, 100.0, (48, 48)).astype(np.float32)
+    proc = _shwfs_process({"centroider": centroider})
+    setattr(proc, f"offset_{axis}", -3)
+    proc.set_reference_image(np.roll(image, 1, axis=(0, 1)))
+    slopes = proc._compute_slopes_shwfs(image).reshape(2, 4, 4)
+    outside = slopes[:, :, 0] if axis == "x" else slopes[:, 0]
+    assert np.all(outside == 0.0)
+    assert np.all(slopes[:, 1:, 1:] != 0.0)
+
+
 def test_wcog_gain_correction_values():
     assert sp.wcog_gain_correction(4.0, 0.0) == 1.0
     assert sp.wcog_gain_correction(4.0, 4.0) == pytest.approx(2.0)
