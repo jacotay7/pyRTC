@@ -360,6 +360,92 @@ def test_worker_threads_start_once_and_end_on_close():
     assert comp.work_threads == threads
 
 
+class RelayComponent(Component):
+    def __init__(self, source, target, functions=("relay",), delay=0.0):
+        super().__init__({"functions": list(functions)})
+        self.delay = delay
+        self.register_input_stream("x", source)
+        self.register_output_stream("y", target)
+
+    def relay(self):
+        frame = self.read_stream("x")
+        time.sleep(self.delay)
+        self.write_stream("y", frame)
+
+    def stop_from_inside(self):
+        self.read_stream("x")
+        self.stop()
+
+
+def _relay(**kwargs):
+    source = private_stream("src", (2,), np.float32)
+    target = private_stream("dst", (2,), np.float32)
+    source.write(np.zeros(2, dtype=np.float32))
+    return source, target, RelayComponent(source, target, **kwargs)
+
+
+@pytest.mark.parametrize("coarse_clock", [False, True])
+def test_stop_lets_no_later_frame_through(coarse_clock, monkeypatch):
+    if coarse_clock:
+        # On Windows a frame can carry the same time as stop().
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+        monkeypatch.setattr(time, "time_ns", lambda: int(now * 1e9))
+    source, target, comp = _relay()
+    comp.start()
+    target.wait_for_count(after=0, timeout=5.0)  # the worker now waits for input
+
+    written = target.count
+    stopping = threading.Thread(target=comp.stop)
+    stopping.start()
+    while comp.running:
+        time.sleep(1e-4)
+    # The worker is still in its blocking read when this frame arrives.
+    source.write(np.ones(2, dtype=np.float32))
+    stopping.join()
+    source.write(np.ones(2, dtype=np.float32))
+    time.sleep(0.2)
+    assert target.count == written
+
+    comp.start()  # resumes with the newest frame
+    assert target.read_after(written, timeout=5.0).tolist() == [1.0, 1.0]
+    comp.close()
+
+
+def test_stop_finishes_a_frame_published_before_it():
+    source, target, comp = _relay(delay=0.05)
+    comp.start()
+    target.wait_for_count(after=0, timeout=5.0)
+    time.sleep(0.05)  # back in the blocking read
+
+    source.write(np.ones(2, dtype=np.float32))
+    comp.stop()
+    assert target.count == 2
+    assert target.read().tolist() == [1.0, 1.0]
+    comp.close()
+
+
+def test_reads_outside_the_workers_go_on_after_stop():
+    """Calibration reads from the caller's thread while the workers pause."""
+    source, target, comp = _relay()
+    comp.start()
+    target.wait_for_count(after=0, timeout=5.0)
+    comp.stop()
+    source.write(np.ones(2, dtype=np.float32))
+    assert comp.read_stream("x", timeout=1.0).tolist() == [1.0, 1.0]
+    comp.close()
+
+
+def test_worker_can_stop_its_own_component():
+    _source, _target, comp = _relay(functions=["stop_from_inside"])
+    started = time.monotonic()
+    comp.start()
+    while comp.running and time.monotonic() - started < 5.0:
+        time.sleep(0.005)
+    comp.close()
+    assert time.monotonic() - started < 1.0
+
+
 def test_closing_an_unstarted_component_starts_no_threads():
     comp = DummyComponent({"functions": ["anything"]})
     comp.close()

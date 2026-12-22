@@ -710,6 +710,26 @@ def _iterate(loop, worker, signal, frames=1):
     return loop.wfc_shm.read().copy()
 
 
+def test_flattened_corrector_stays_flat_after_stop():
+    loop = _streamed_loop()
+    loop.worker_functions = ["standard_integrator"]
+    loop.affinity = None
+    ones = np.ones(3, dtype=np.float32)
+    loop.signal_shm.write(ones)
+    written = loop.wfc_shm.count
+    loop.start()
+    try:
+        assert np.any(loop.wfc_shm.read_after(written, timeout=10.0))
+
+        loop.stop()
+        loop.flatten()
+        loop.signal_shm.write(ones)
+        time.sleep(0.3)
+        assert not np.any(loop.wfc_shm.read())
+    finally:
+        loop.close()
+
+
 @pytest.mark.parametrize("worker", ["standard_integrator", "leaky_integrator"])
 def test_integrators_clip_to_absolute_limits(worker):
     loop = _streamed_loop()

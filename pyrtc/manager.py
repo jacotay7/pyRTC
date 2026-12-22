@@ -34,7 +34,7 @@ logger = get_logger(__name__)
 def work(obj, function_name, affinity):
     """Run one component worker function in a loop until the component closes."""
     set_affinity_and_priority(function_name, affinity, getattr(obj, "realtime_priority", 0))
-    work_function = getattr(obj, function_name, None)
+    work_function = obj._worker_call(function_name)
     while obj.alive:
         if obj.running:
             try:
