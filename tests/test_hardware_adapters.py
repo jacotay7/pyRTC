@@ -180,6 +180,83 @@ def test_spinnaker_science_camera_init_and_controls(monkeypatch):
     assert cam.camera.released is True
 
 
+def test_ximea_and_spinnaker_release_the_camera_when_the_constructor_fails(monkeypatch):
+    """A camera refuses to stop before it started acquiring; it must still be closed."""
+
+    from testsupport import private_stream
+
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.wavefront_sensor"), "create_stream", private_stream
+    )
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.science_camera"), "create_stream", private_stream
+    )
+    released = []
+
+    def _refuse(*_args, **_kwargs):
+        raise RuntimeError("rejected")
+
+    class _XiCamera:
+        set_param = stop_acquisition = _refuse
+
+        def open_device_by(self, mode, serial):
+            pass
+
+        def close_device(self):
+            released.append("ximea")
+
+    fake_xiapi = types.SimpleNamespace(Camera=_XiCamera, Image=object)
+    monkeypatch.setitem(sys.modules, "ximea", types.SimpleNamespace(xiapi=fake_xiapi))
+    monkeypatch.setitem(sys.modules, "ximea.xiapi", fake_xiapi)
+    sys.modules.pop("pyrtc.hardware.ximea_wfs", None)
+    ximea = importlib.import_module("pyrtc.hardware.ximea_wfs")
+    # Holding the exception keeps the component alive, so __del__ cannot help.
+    with pytest.raises(RuntimeError, match="rejected") as ximea_error:
+        ximea.XIMEAWFS(
+            {"name": "wfs", "serial": "1", "width": 8, "height": 8, "gain": 3, "functions": []}
+        )
+    assert released == ["ximea"]
+
+    node = types.SimpleNamespace(set_node_value=_refuse, set_node_value_from_str=_refuse)
+
+    class _SpinCamera:
+        camera_nodes = types.SimpleNamespace(ExposureAuto=node)
+        end_acquisition = _refuse
+
+        def init_cam(self):
+            pass
+
+        def deinit_cam(self):
+            released.append("deinit")
+
+        def release(self):
+            released.append("release")
+
+    class _CameraList:
+        @staticmethod
+        def create_from_system(system, update_cams=True, update_interfaces=True):
+            return types.SimpleNamespace(create_camera_by_index=lambda index: _SpinCamera())
+
+    monkeypatch.setitem(sys.modules, "rotpy.camera", types.SimpleNamespace(CameraList=_CameraList))
+    monkeypatch.setitem(sys.modules, "rotpy.system", types.SimpleNamespace(SpinSystem=object))
+    sys.modules.pop("pyrtc.hardware.spinnaker_science_cam", None)
+    spinnaker = importlib.import_module("pyrtc.hardware.spinnaker_science_cam")
+    with pytest.raises(RuntimeError, match="rejected") as spinnaker_error:
+        spinnaker.SpinnakerScienceCamera(
+            {
+                "name": "psf",
+                "index": 0,
+                "width": 8,
+                "height": 8,
+                "dark_count": 1,
+                "integration": 1,
+                "functions": [],
+            }
+        )
+    assert released == ["ximea", "deinit", "release"]
+    del ximea_error, spinnaker_error
+
+
 def test_ximea_and_spinnaker_frames_follow_camera_axes(monkeypatch):
     """#162: (height, width) SDK frames land at [y, x], and a +x spot shift gives +sx."""
 
@@ -342,6 +419,43 @@ def test_alpao_dm_init_and_layout(monkeypatch, tmp_path):
     assert dm.CAP == 0.5
     dm.__del__()
     assert dm.dm.reset is True
+
+
+def test_alpao_dm_is_reset_when_the_constructor_fails(monkeypatch, tmp_path):
+    from testsupport import private_stream
+
+    monkeypatch.setattr(
+        importlib.import_module("pyrtc.wavefront_corrector"), "create_stream", private_stream
+    )
+    resets = []
+
+    class _DM:
+        def __init__(self, serial):
+            pass
+
+        def Get(self, key):
+            return 97
+
+        def Reset(self):
+            resets.append(True)
+
+    monkeypatch.setitem(sys.modules, "Lib64.asdk", types.SimpleNamespace(DM=_DM))
+    module = importlib.import_module("pyrtc.hardware.alpao_dm")
+    layout_file = tmp_path / "layout.npy"
+    np.save(layout_file, np.ones((4, 4), dtype=bool))
+    with pytest.raises(ValueError, match="layout_file has 16") as error:
+        module.ALPAODM(
+            {
+                "name": "wfc",
+                "serial": "BAX123",
+                "num_actuators": 97,
+                "num_modes": 4,
+                "layout_file": str(layout_file),
+                "functions": [],
+            }
+        )
+    assert resets == [True]
+    del error
 
 
 @pytest.mark.parametrize("count", [69, 97, 241, 468, 820])

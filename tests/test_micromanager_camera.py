@@ -196,6 +196,18 @@ def test_science_camera_frames_follow_camera_axes(mm):
         camera.close()
 
 
+def test_failed_setup_still_resets_the_core(mm, monkeypatch):
+    def _refuse(self, *args):
+        raise RuntimeError("rejected")
+
+    monkeypatch.setattr(_Core, "setExposure", _refuse)
+    monkeypatch.setattr(_Core, "isSequenceRunning", _refuse)
+    with pytest.raises(RuntimeError, match="rejected") as error:
+        mm.MicroManagerWFS(_conf(exposure=1.0))
+    assert _Core.instances[-1].calls[-1] == ("reset",)
+    del error
+
+
 def test_config_is_required(mm):
     with pytest.raises(ValueError, match="mm_config"):
         mm.MicroManagerWFS({"name": "wfs", "width": 4, "height": 3, "functions": []})

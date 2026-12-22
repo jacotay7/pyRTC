@@ -39,6 +39,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from pyrtc.hardware import release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
@@ -137,13 +138,13 @@ class _MicroManagerDevice:
         if core is None:
             return
         self._core = None
-        try:
+
+        def stop_acquisition():
             if core.isSequenceRunning():
                 core.stopSequenceAcquisition()
-            core.reset()
-            self.logger.info("Closed Micro-Manager camera")
-        except Exception:
-            self.logger.exception("Failed while closing the Micro-Manager camera")
+
+        release_device(self.logger, "the Micro-Manager camera", stop_acquisition, core.reset)
+        self.logger.info("Closed Micro-Manager camera")
 
 
 class MicroManagerWFS(_MicroManagerDevice, WavefrontSensor):
@@ -153,7 +154,11 @@ class MicroManagerWFS(_MicroManagerDevice, WavefrontSensor):
 
     def __init__(self, conf):
         super().__init__(conf)
-        self._open_micromanager(conf)
+        try:
+            self._open_micromanager(conf)
+        except Exception:
+            self.close()
+            raise
 
     def expose(self):
         self.data = self._grab()
@@ -173,7 +178,11 @@ class MicroManagerScienceCamera(_MicroManagerDevice, ScienceCamera):
 
     def __init__(self, conf):
         super().__init__(conf)
-        self._open_micromanager(conf)
+        try:
+            self._open_micromanager(conf)
+        except Exception:
+            self.close()
+            raise
 
     def expose(self):
         self.data = self._grab()

@@ -110,6 +110,7 @@ class ALPAODM(WavefrontCorrector):
             )
         except Exception:
             logger.exception("Failed to initialize ALPAO DM")
+            self.close()
             raise
 
         return

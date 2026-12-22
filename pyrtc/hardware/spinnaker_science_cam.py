@@ -8,6 +8,7 @@ publishes frames into the normal pyrtc science-camera pipeline.
 
 import numpy as np
 
+from pyrtc.hardware import release_device
 from pyrtc.logging_utils import get_logger
 from pyrtc.manager import launch_component
 from pyrtc.science_camera import ScienceCamera
@@ -72,6 +73,7 @@ class SpinnakerScienceCamera(ScienceCamera):
             self.logger.info("Initialized Spinnaker science camera index=%s", self.index)
         except Exception:
             logger.exception("Failed to initialize Spinnaker science camera")
+            self.close()
             raise
 
         return
@@ -163,13 +165,14 @@ class SpinnakerScienceCamera(ScienceCamera):
         finally:
             camera = getattr(self, "camera", None)
             if camera is not None:
-                try:
-                    camera.end_acquisition()
-                    camera.deinit_cam()
-                    camera.release()
-                    component_logger.info("Closed Spinnaker science camera")
-                except Exception:
-                    component_logger.exception("Failed while closing Spinnaker science camera")
+                release_device(
+                    component_logger,
+                    "the Spinnaker camera",
+                    camera.end_acquisition,
+                    camera.deinit_cam,
+                    camera.release,
+                )
+                component_logger.info("Closed Spinnaker science camera")
 
         return
 
