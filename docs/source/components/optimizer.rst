@@ -61,6 +61,8 @@ The base class is intentionally generic. A real optimizer subclass usually defin
 - how a trial is applied to the running system
 - how the objective value is measured
 - how the best result is committed once optimization ends
+- what the trials change (``save_state``) and how to put it back (``restore_state``),
+  so a failed or interrupted run does not leave the system on an arbitrary trial
 
 The examples under `pyrtc.hardware` are the right starting point for system-specific tuning logic.
 

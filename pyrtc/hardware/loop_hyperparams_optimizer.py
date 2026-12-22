@@ -11,8 +11,6 @@ import os
 import sys
 import time
 
-import numpy as np
-
 from pyrtc.logging_utils import get_logger
 from pyrtc.optimizer import Optimizer
 from pyrtc.rpc import Listener
@@ -73,15 +71,20 @@ class LoopOptimizer(Optimizer):
                 self.loop.run("flatten")
             self.loop.run("start")
 
-            result = np.empty(self.num_reads)
-            for i in range(self.num_reads):
-                result[i] = self.strehl_shm.read_new()
-            score = np.mean(result)
+            score = self._average_new(
+                lambda: self._read_new("strehl", self.strehl_shm), self.num_reads
+            )
             self.logger.info("Evaluated loop optimizer trial score=%s", score)
             return score
         except Exception:
             self.logger.exception("Failed while evaluating loop optimizer trial")
             raise
+
+    def save_state(self):
+        return self._save_loop_state("num_dropped_modes", "gain", "leaky_gain")
+
+    def restore_state(self, state):
+        self._restore_loop_state(state, reload="load_im")
 
     def apply_trial(self, trial):
         try:
