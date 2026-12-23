@@ -131,6 +131,10 @@ All notable changes to `pyrtcao` will be documented in this file.
 
 ### Fixed
 
+- **Closing a component while another thread uses its streams no longer crashes
+  the process (#247),** for example when a script closes the manager during a
+  calibration. The other thread gets an exception instead. Fixed in pyshmem
+  1.4.1, now the minimum version.
 - **Late calibration pokes no longer corrupt the interaction matrix (#248).**
   On a busy machine a poke could be averaged before the signal showed it, which
   silently spoiled its column. `push-pull` and `hadamard` calibrations now

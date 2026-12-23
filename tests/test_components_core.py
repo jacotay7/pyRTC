@@ -1,4 +1,7 @@
 import importlib
+import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -604,3 +607,47 @@ def test_counters_report_frames_skips_and_failures():
     counts = comp.counters()["inputs"]["signal"]
     assert (counts["frames"], counts["skipped"]) == (3, 3)
     comp.close()
+
+
+_CLOSE_WHILE_WRITING = """
+import sys, threading
+import numpy as np
+from testsupport import bare_component
+from pyrtc.component import Component
+from pyrtc.streams import open_stream
+
+frame = np.ones((1024, 1024), dtype=np.float32)
+for _ in range(40):
+    component = bare_component(Component)
+    component.register_output_stream("wfs", open_stream(sys.argv[1]))
+    writing = threading.Event()
+    errors = []
+
+    def write():
+        try:
+            while True:
+                component.write_stream("wfs", frame)
+                writing.set()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=write)
+    thread.start()
+    writing.wait()
+    component.close()
+    thread.join()
+    assert len(errors) == 1
+"""
+
+
+def test_close_while_another_thread_writes_does_not_crash():
+    """In a subprocess, because the failure is a segmentation fault (#247)."""
+    stream = private_stream("wfs", (1024, 1024), np.float32)
+    result = subprocess.run(
+        [sys.executable, "-c", _CLOSE_WHILE_WRITING, stream.name],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
